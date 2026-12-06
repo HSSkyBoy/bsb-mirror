@@ -1,139 +1,85 @@
-# BSB Mirror
+# SponsorBlock 相容 API 鏡像與獨立節點
 
-通用、開源、零預設第三方上游的 BilibiliSponsorBlock 相容鏡像與獨立節點方案（示範站：`bsb.nkbe.top`）。
+開源、零預設第三方上游的 B 站影片分段跳過 API 鏡像與獨立節點方案，包含 **Tencent EdgeOne 邊緣代理**與**獨立 VPS 持久層**（示範站：`bsb.nkbe.top`）。
 
-> **中立設計原則**：本倉庫**不內建任何第三方服務位址**，也不會在未設定的情況下自動連線任何外部站點。所有上游伺服器位址均須由部署者透過環境變數、安裝互動輸入或設定檔自行指定；若留空，VPS 端將以**純本地離線模式**獨立運行。任何人皆可直接 Fork 本倉庫並填入自己的網域與上游位址來架設鏡像。
+本倉庫不內建任何第三方上游位址，未設定時不會主動連線外部站點。所有上游均由部署者透過環境變數或設定檔自行指定；留空時，VPS 端會直接以純本地模式運行。
 
 ---
 
-## 架構與三種部署方式
+## 搭配瀏覽器擴充功能
 
-本倉庫同時包含兩套可獨立運行、亦可串接組合的元件：
+架設完成後，推薦搭配開源擴充功能 **[BiliFlashDrop](https://chromewebstore.google.com/detail/biliflashdrop/bpheenkkpfbnibpaigfbpgpdgegicnlk)**（Chrome Web Store）使用：
 
-1. **邊緣快取代理層（`functions/`，適用 Tencent EdgeOne Makers）**
-   - 面向訪客提供短時邊緣快取（`s-maxage=60`、`stale-if-error=86400`）與多上游自動故障切換。
-   - **未設定環境變數時不會連線任何上游**（`/api/*` 回傳 `503 upstream_not_configured`）。
-2. **獨立持久 VPS 鏡像層（`vps/`，適用任意 Linux / Debian 12 VPS 或精簡容器）**
-   - 零第三方依賴（僅使用 Node.js 22+ 內建 `node:sqlite` + `node:http`），可獨立提供完整 API 服務與本地 SQLite 寫入／投票。
-   - 支援三種用法：
-     - **純獨立 VPS 節點（無任何上游）**：留空 `UPSTREAM_PRIMARY`，透過 `bsb-mirrorctl import` 匯入公開 CSV/`.zip` 資料庫，或直接作為全新社群節點獨立讀寫。
-     - **上游同步 + 斷線生存 VPS 節點**：填入你自行指定的 `UPSTREAM_PRIMARY`，平時背景限速同步全庫 65,536 個前綴（強 ETag `304` 增量更新）；上游斷線時自動切入生存模式繼續服務。
-     - **EdgeOne + VPS 雙層高可用**：在 EdgeOne 設定 `BSB_VPS_ORIGIN` 指向你的 VPS，搭配可選的 `BSB_PRIMARY_ORIGIN` / `BSB_FALLBACK_ORIGIN`，達成邊緣加速 + 抗主站斷線。
+* **自訂伺服器優先**：採用 GPL-3.0 開源、無廣告追蹤，預設不綁定任何第三方後端；安裝後在擴充功能「選項」中授權網域權限並填入你的自建節點位址即可連線。
+* **完整分段與隱私機制**：支援自動跳過或靜音置入廣告、片頭片尾、求三連提醒，以及一鍵空降高能片段、進度條分段標記、UP 主白名單、本地關鍵字規則與片段提交／投票，查詢預設啟用 k-anonymity 保護觀看隱私。
+
+---
+
+## 元件與用法
+
+倉庫拆成兩部分，可以單獨跑，也可以串在一起用：
+
+1. **獨立 VPS 鏡像（`vps/`）**
+   只用到 Node.js 22+ 內建的 `node:sqlite` 與 `node:http`，不依賴 Docker、PostgreSQL、Redis，也不需要 `npm install`。
+   * **純本地模式**：留空 `UPSTREAM_PRIMARY`，透過 `bsb-mirrorctl import` 匯入公開的 CSV / `.zip` 資料庫，或當成全新節點獨立讀寫。
+   * **上游同步模式**：填入自訂的 `UPSTREAM_PRIMARY` 後，背景會以限速方式輪詢 65,536 個前綴並透過強 ETag `304` 增量更新；主站連不上時自動改由本地 SQLite 接手查詢。
+2. **EdgeOne 邊緣代理（`functions/`）**
+   部署在 Tencent EdgeOne Makers，負責短時邊緣快取（`s-maxage=60`、`stale-if-error=86400`）與多上游故障切換。未填任何上游環境變數時，`/api/*` 會直接回傳 `503 upstream_not_configured`。
 
 ```text
-  Client / Extension
-         │
-         ▼
-  [可選] EdgeOne Edge Proxy (例如 bsb.nkbe.top / functions/_proxy.js)
-   ├─ 邊緣快取 (s-maxage=60, stale-if-error=86400)
-   └─ 多上游故障切換（全數由部署者環境變數自行填入）
-        ├──▶ [可選] BSB_PRIMARY_ORIGIN (由部署者自行填寫)
-        ├──▶ [可選] BSB_VPS_ORIGIN     (獨立 VPS: vps/server.mjs + SQLite)
-        │             ├─ 本地 SQLite 65,536 前綴 gzip 快照
-        │             ├─ 支援離線 CSV/ZIP 灌庫與本地寫入/投票
-        │             └─ 上游未設定或斷線時自動以本地模式獨立運行
-        └──▶ [可選] BSB_FALLBACK_ORIGIN (由部署者自行填寫)
+Client / BiliFlashDrop
+        │
+        ▼
+[可選] EdgeOne Proxy (functions/_proxy.js)
+  ├─ 邊緣快取 + 多上游故障切換
+  ├──▶ [可選] BSB_PRIMARY_ORIGIN
+  ├──▶ [可選] BSB_VPS_ORIGIN (vps/server.mjs + SQLite)
+  │             ├─ 65,536 前綴 gzip 快照
+  │             ├─ CSV / ZIP 離線灌庫與本地寫入／投票
+  │             └─ 上游未設定或斷線時自動切回本地模式
+  └──▶ [可選] BSB_FALLBACK_ORIGIN
 ```
 
 ---
 
-## 核心特性
+## 部署 VPS 節點（Linux `x64` / `arm64`）
 
-### EdgeOne 邊緣代理（`functions/_proxy.js`）
-- **多上游故障切換**：支援 `primary-first`（預設）與 `vps-first` 模式；在 `vps-first` 模式下讀取優先走 VPS，寫入預設仍優先送往 `BSB_PRIMARY_ORIGIN`（可由 `BSB_WRITE_PRIMARY_FIRST` 控制）。也可使用 `BSB_UPSTREAMS` 逗號分隔清單自訂任意數量的上游節點。
-- **快取契約控制**：
-  - 唯讀查詢（`/api/skipSegments*`、`/api/lockCategories*`、`/api/videoLabels*`、`/api/portVideo*`、`/api/segmentInfo`、`/api/searchSegments`、`/api/contentLabels*`、`/api/overview`、`/api/communityStats`、`/api/leaderboard`）：設定 `s-maxage=60`（404 為 `30`）、`stale-while-revalidate=120, stale-if-error=86400`。
-  - `/api/update`、寫入介面，以及帶有 `X-SKIP-CACHE: 1` 的請求：強制 `Cache-Control: no-store`。
-  - 完整保留 `304 Not Modified`、`ETag` 與 CORS 標頭。
-- **SSL 驗證相容**：僅對 `/`、`/mirror`、`/api/*` 掛載函式，不攔截 `/.well-known/` 憑證驗證路徑。
+在 Debian 12 或常見 Linux 環境執行安裝腳本即可。腳本會檢查系統是否有 Node.js 22.5+，沒有的話會自動下載可攜版到 `/opt/bsb-mirror/runtime`；同時相容 `systemd` 與無 init 的精簡容器（改用內建看門狗腳本與 5 MiB 日誌輪替）。
 
-### 獨立持久 VPS 鏡像（`vps/`）
-- **零外部套件膨脹**：純 Node.js 22+ 內建模組實作，**無需 Docker、PostgreSQL、Redis 或 `npm install`**。
-- **低配容器友善**：
-  - 同時相容 `systemd` 與無 init 系統的精簡容器（自動啟用 `supervisor.sh` 看門狗與 5 MiB 日誌輪替）。
-  - 預設限制 `NODE_OPTIONS=--max-old-space-size=160`、SQLite `cache_size=-8000`（約 8 MiB）、`mmap_size=0`、`WAL` 自動截斷檢查點，並內建 `MIN_FREE_DISK_MB=512` 磁碟空間保護。
-- **可選的背景增量同步（`vps/sync.mjs`）**：
-  - 僅在部署者明確設定 `UPSTREAM_PRIMARY` 時啟用；以限速（預設 `6 req/s`、`concurrency=2`）與斷點續傳游標輪詢 `0000`–`ffff` 前綴，並自動剝離弱 ETag 前綴 `W/` 以觸發 `304 Not Modified`。
-- **完整 API 與本地生存寫入（`vps/server.mjs`）**：
-  - 相容 `/api/skipSegments`（`?videoID=` 與 `/:prefix` 4–32 位前綴、`cid`、`categories`、`actionTypes`）、`/api/videoLabels`、`/api/lockCategories`、`/api/portVideo`、`/api/overview`、`/api/communityStats`、`/api/leaderboard`、`/api/ready`、`/api/capabilities`、`/api/status`、`/mirror`。
-  - 無上游或上游斷線時，`POST /api/skipSegments` 與 `voteOnSponsorTime`（`SURVIVAL_WRITES=true`）會直接寫入本地 SQLite 並於查詢立即合併生效（總票數 `<= -2` 自動隱藏）。
-- **離線 CSV / `.zip` 灌庫（`vps/import-csv.mjs`）**：串流分片匯入 `sponsorTimes.csv` 與 `lockCategories.csv`，低記憶體佔用。
+### 1. 安裝
 
----
-
-## 資源佔用預估（Debian 12 / 2 GiB RAM 基準）
-
-| 項目 | 預估佔用 | 備註 |
-| --- | --- | --- |
-| 常駐記憶體（RSS） | ~35–70 MiB | `--max-old-space-size=160` + SQLite 8 MiB 快取限制 |
-| 執行環境（Node.js） | 0 或 ~95 MiB | 系統已有 Node >= 22.5 時沿用；否則自動下載 `.tar.gz` 到 `/opt/bsb-mirror/runtime` |
-| SQLite 資料庫 | ~150–400 MiB | 65,536 前綴快照以 gzip (level 4) 壓縮儲存，空陣列不存 BLOB |
-| 服務日誌 | <= 10 MiB | 單檔超過 5 MiB 自動輪替為 `.old` |
-
----
-
-## 一鍵搭建獨立 VPS 鏡像（Debian 12 / Linux `x64` & `arm64`）
-
-### 1. 執行安裝腳本
-
-安裝腳本會互動詢問你要對接的上游網址；**直接按 Enter 留空即以純本地離線模式安裝**（不會連線任何外部站點）：
+互動安裝（問到上游網址時直接按 Enter 留空，就會以純本地離線模式安裝）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/HSSkyBoy/bsb-mirror/main/vps/install.sh | bash
+curl -fsSL [https://raw.githubusercontent.com/HSSkyBoy/bsb-mirror/main/vps/install.sh](https://raw.githubusercontent.com/HSSkyBoy/bsb-mirror/main/vps/install.sh) | bash
 ```
 
-也可以在執行前透過環境變數直接指定（適合自動化部署）：
+若要直接帶參數非互動安裝：
 
 ```bash
-# 範例 A：純本地離線模式（不對接任何上游）
+# 純本地離線模式
 NON_INTERACTIVE=1 PORT=9876 \
-  curl -fsSL https://raw.githubusercontent.com/HSSkyBoy/bsb-mirror/main/vps/install.sh | bash
+  curl -fsSL [https://raw.githubusercontent.com/HSSkyBoy/bsb-mirror/main/vps/install.sh](https://raw.githubusercontent.com/HSSkyBoy/bsb-mirror/main/vps/install.sh) | bash
 
-# 範例 B：對接你自己指定的上游伺服器
-UPSTREAM_PRIMARY="https://your-upstream.example.com" PORT=9876 \
-  curl -fsSL https://raw.githubusercontent.com/HSSkyBoy/bsb-mirror/main/vps/install.sh | bash
+# 對接自行指定的上游
+UPSTREAM_PRIMARY="[https://your-upstream.example.com](https://your-upstream.example.com)" PORT=9876 \
+  curl -fsSL [https://raw.githubusercontent.com/HSSkyBoy/bsb-mirror/main/vps/install.sh](https://raw.githubusercontent.com/HSSkyBoy/bsb-mirror/main/vps/install.sh) | bash
 ```
 
-<details>
-<summary>安裝與執行期環境變數說明（/opt/bsb-mirror/config.env）</summary>
-
-| 變數 | 預設值 | 說明 |
-| --- | --- | --- |
-| `INSTALL_DIR` | `/opt/bsb-mirror` | 安裝目錄 |
-| `HOST` | `0.0.0.0` | 監聽位址 |
-| `PORT` | `9876` | HTTP 監聽埠 |
-| `UPSTREAM_PRIMARY` | `""`（空） | 部署者自行指定的上游位址；留空則純本地運行 |
-| `NON_INTERACTIVE` | `0` | 設為 `1` 時跳過互動詢問，直接採用環境變數 |
-| `UPSTREAM_TIMEOUT_MS` | `5000` | VPS 請求上游逾時（毫秒） |
-| `SERVE_STRATEGY` | `local-first` | `local-first`（優先本地 SQLite + 背景 SWR）或 `upstream-first` |
-| `CACHE_TTL_SEC` | `300` | 前綴快照背景刷新間隔（秒） |
-| `KV_TTL_SEC` | `300` | `/api/overview` 等統計快取刷新間隔（秒） |
-| `SURVIVAL_WRITES` | `true` | 無上游或上游離線時是否允許本地提交與投票 |
-| `SYNC_ENABLED` | 依 `UPSTREAM_PRIMARY` 自動決定 | 有填上游時預設 `true`，留空則為 `false` |
-| `SYNC_RATE_PER_SEC` | `6` | 背景同步每秒請求數上限 |
-| `SYNC_CONCURRENCY` | `2` | 背景同步併發數 |
-| `SYNC_INTERVAL_HOURS` | `12` | 每輪全庫增量同步間隔（小時） |
-| `SYNC_SUPPLEMENTARY` | `true` | 是否同步 `videoLabels`、`lockCategories`、`portVideo` |
-| `MIN_FREE_DISK_MB` | `512` | 可用磁碟低於此值（MiB）時自動暫停同步 |
-| `NODE_VERSION` | `22.14.0` | 無系統 Node 22+ 時下載的可攜式 Node 版本 |
-| `NODE_MIRROR` | `https://nodejs.org/dist` | Node.js `.tar.gz` 下載鏡像源 |
-
-</details>
-
-### 2. 日常管理命令（`bsb-mirrorctl`）
+### 2. 管理指令（`bsb-mirrorctl`）
 
 ```bash
-bsb-mirrorctl status                   # 查看運行狀態、RSS 記憶體、DB 大小與 /mirror 即時統計
-bsb-mirrorctl logs                     # 即時追蹤日誌
-bsb-mirrorctl start | stop | restart   # 啟停服務（自動適配 systemd 或容器看門狗）
-bsb-mirrorctl sync                     # 手動執行一輪同步（需先設定 UPSTREAM_PRIMARY）
-bsb-mirrorctl import /path/db.zip      # 從 database.zip 或含 sponsorTimes.csv 的目錄離線灌庫
-bsb-mirrorctl uninstall                # 停止並移除服務（保留 /opt/bsb-mirror/data 資料）
+bsb-mirrorctl status                   # 運行狀態、RSS 記憶體、DB 大小與 /mirror 統計
+bsb-mirrorctl logs                     # 即時查看日誌
+bsb-mirrorctl start | stop | restart   # 啟停服務
+bsb-mirrorctl sync                     # 手動跑一輪同步（需先設定 UPSTREAM_PRIMARY）
+bsb-mirrorctl import /path/db.zip      # 串流匯入 database.zip 或含 sponsorTimes.csv 的目錄
+bsb-mirrorctl uninstall                # 移除服務（保留 /opt/bsb-mirror/data）
 ```
 
-### 3. 套用 HTTPS 反向代理
+### 3. 反向代理（HTTPS）
 
-**Caddy（推薦，自動申請憑證）：**
+**Caddy：**
 
 ```caddyfile
 your-vps-domain.example.com {
@@ -149,7 +95,7 @@ server {
     server_name your-vps-domain.example.com;
 
     location / {
-        proxy_pass http://127.0.0.1:9876;
+        proxy_pass [http://127.0.0.1:9876](http://127.0.0.1:9876);
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -159,53 +105,105 @@ server {
 }
 ```
 
+<details>
+<summary>VPS 環境變數一覽（<code>/opt/bsb-mirror/config.env</code>）</summary>
+
+| 變數 | 預設值 | 說明 |
+| --- | --- | --- |
+| `INSTALL_DIR` | `/opt/bsb-mirror` | 安裝目錄 |
+| `HOST` | `0.0.0.0` | 監聽位址 |
+| `PORT` | `9876` | HTTP 監聽埠 |
+| `UPSTREAM_PRIMARY` | `""` | 上游位址；留空則純本地運行 |
+| `NON_INTERACTIVE` | `0` | 設為 `1` 跳過互動詢問，直接讀環境變數 |
+| `UPSTREAM_TIMEOUT_MS` | `5000` | 請求上游逾時（毫秒） |
+| `SERVE_STRATEGY` | `local-first` | `local-first`（優先本地 SQLite + 背景 SWR）或 `upstream-first` |
+| `CACHE_TTL_SEC` | `300` | 前綴快照背景刷新間隔（秒） |
+| `KV_TTL_SEC` | `300` | `/api/overview` 等統計快取刷新間隔（秒） |
+| `SURVIVAL_WRITES` | `true` | 無上游或上游離線時是否允許本地提交與投票 |
+| `SYNC_ENABLED` | 依 `UPSTREAM_PRIMARY` 決定 | 有填上游預設 `true`，留空為 `false` |
+| `SYNC_RATE_PER_SEC` | `6` | 背景同步每秒請求數上限 |
+| `SYNC_CONCURRENCY` | `2` | 背景同步併發數 |
+| `SYNC_INTERVAL_HOURS` | `12` | 每輪全庫增量同步間隔（小時） |
+| `SYNC_SUPPLEMENTARY` | `true` | 是否同步 `videoLabels`、`lockCategories`、`portVideo` |
+| `MIN_FREE_DISK_MB` | `512` | 可用磁碟低於此值（MiB）時暫停同步 |
+| `NODE_VERSION` | `22.14.0` | 系統無 Node 22+ 時下載的可攜版本 |
+| `NODE_MIRROR` | `https://nodejs.org/dist` | Node.js `.tar.gz` 下載源 |
+
+</details>
+
 ---
 
-## EdgeOne Makers 部署與設定（Fork 自建指南）
+## 部署 EdgeOne 邊緣代理
 
-1. Fork 本倉庫到你的 GitHub 帳號，並在 **Tencent EdgeOne Makers** 建立專案：
-   - **Framework Preset**：`Other` / `None`
-   - **Output Directory**：`public`
-   - **Build / Install Command**：留空
-2. 在 EdgeOne **Domain Management** 綁定你自己的自訂網域（例如 `bsb.nkbe.top` 或 `mirror.example.com`，若使用 Cloudflare DNS 建議設為 `DNS only` 灰雲）。
-3. **務必在專案 Environment Variables 填入至少一個上游位址**，否則 `/api/*` 會回傳 `503 upstream_not_configured`：
+1. Fork 本倉庫，在 **Tencent EdgeOne Makers** 建立專案：
+   * **Framework Preset**：`Other` / `None`
+   * **Output Directory**：`public`
+   * **Build / Install Command**：留空
+2. 在 **Domain Management** 綁定網域（若 DNS 託管在 Cloudflare，建議切為 `DNS only` 灰雲）。
+3. 到 **Settings -> Environment Variables** 至少填入一個上游位址，否則 `/api/*` 會回傳 `503 upstream_not_configured`。所有上游位址只在後台設定，不會進 Git 紀錄。
+
+函式只掛載在 `/`、`/mirror` 與 `/api/*`，不會攔截 `/.well-known/` 憑證驗證路徑。
+
+<details>
+<summary>EdgeOne 環境變數一覽</summary>
 
 | 環境變數 | 預設值 | 說明 |
 | --- | --- | --- |
-| `BSB_PRIMARY_ORIGIN` | `""`（空） | 主要上游位址（由你自行填寫，例如 `https://your-upstream.example.com`） |
-| `BSB_VPS_ORIGIN` | `""`（空） | 你的獨立 VPS HTTPS 位址（例如 `https://your-vps-domain.example.com`） |
-| `BSB_FALLBACK_ORIGIN` | `""`（空） | 末位備用上游位址（選填） |
-| `BSB_UPSTREAMS` | `""`（空） | 若設定逗號分隔 URL 清單，將直接依序作為上游鏈使用 |
-| `BSB_MIRROR_MODE` | `primary-first` | `primary-first` 或 `vps-first`（讀取優先 VPS） |
-| `BSB_WRITE_PRIMARY_FIRST` | `true` | 在 `vps-first` 模式下，寫入請求是否仍優先嘗試 `BSB_PRIMARY_ORIGIN` |
-| `BSB_ROOT_REDIRECT` | `""`（空） | 根路徑 `/` 跳轉目標（選填；未填且無 `BSB_PRIMARY_ORIGIN` 時回傳 JSON 狀態） |
-| `BSB_UPSTREAM_TIMEOUT_MS` | `3000` / `5000` | 單次上游請求逾時（毫秒）；多上游可快取讀取預設 `3000` |
+| `BSB_PRIMARY_ORIGIN` | `""` | 主要上游位址（如 `https://your-upstream.example.com`） |
+| `BSB_VPS_ORIGIN` | `""` | 獨立 VPS 的 HTTPS 位址（如 `https://your-vps-domain.example.com`） |
+| `BSB_FALLBACK_ORIGIN` | `""` | 末位備用上游位址（選填） |
+| `BSB_UPSTREAMS` | `""` | 逗號分隔的 URL 清單；有填時會直接依序當成上游鏈 |
+| `BSB_MIRROR_MODE` | `primary-first` | `primary-first` 或 `vps-first`（讀取優先走 VPS） |
+| `BSB_WRITE_PRIMARY_FIRST` | `true` | `vps-first` 模式下，寫入請求是否仍優先送往 `BSB_PRIMARY_ORIGIN` |
+| `BSB_ROOT_REDIRECT` | `""` | `/` 跳轉目標（留空且無 `BSB_PRIMARY_ORIGIN` 時回傳 JSON 狀態） |
+| `BSB_UPSTREAM_TIMEOUT_MS` | `3000` / `5000` | 單次上游逾時（毫秒）；多上游可快取讀取預設 `3000` |
 
-> **上線前提醒**：因為程式碼不內建預設上游，所有上游網址一律在 **EdgeOne Makers 後台 -> Settings -> Environment Variables** 填寫（不會進到任何 Git 歷史）。若未設定任何上游即部署，`/api/*` 會回傳 `503 upstream_not_configured`。
+</details>
 
 ---
 
-## 倉庫檔案結構一覽
+## API、寫入與快取行為
+
+* **相容端點**：`/api/skipSegments`（`?videoID=` 與 `/:prefix` 4–32 位前綴、`cid`、`categories`、`actionTypes`）、`/api/videoLabels`、`/api/lockCategories`、`/api/portVideo`、`/api/overview`、`/api/communityStats`、`/api/leaderboard`、`/api/ready`、`/api/capabilities`、`/api/status`、`/mirror`。
+* **提交與投票**：上游在線時，寫入請求（`POST /api/skipSegments`、`voteOnSponsorTime`）預設優先轉發給主伺服器；若未設上游或上游斷線（且 `SURVIVAL_WRITES=true`），會改存進本地 SQLite 並立刻在查詢結果合併生效（總票數 `<= -2` 自動隱藏）。本地寫入僅保留在當前節點，不會回推給上游。
+* **EdgeOne 快取規則**：
+  * 唯讀端點：`s-maxage=60`（404 為 `30`）、`stale-while-revalidate=120, stale-if-error=86400`，保留 `304 Not Modified`、`ETag` 與 CORS 標頭。
+  * `/api/update`、寫入端點及帶有 `X-SKIP-CACHE: 1` 的請求：強制 `Cache-Control: no-store`。
+
+---
+
+## 資源佔用（Debian 12 / 2 GiB RAM 基準）
+
+| 項目 | 預估佔用 | 備註 |
+| --- | --- | --- |
+| 常駐記憶體（RSS） | ~35–70 MiB | 預設 `--max-old-space-size=160`，SQLite 快取限制約 8 MiB |
+| Node.js 執行環境 | 0 或 ~95 MiB | 系統已有 Node >= 22.5 時直接沿用 |
+| SQLite 資料庫 | ~150–400 MiB | 65,536 前綴以 gzip (level 4) 壓縮儲存，空陣列不存 BLOB |
+| 服務日誌 | <= 10 MiB | 單檔超過 5 MiB 自動輪替為 `.old` |
+
+---
+
+## 目錄結構與測試
 
 ```text
 bsb-mirror/
-├── edgeone.json                  # EdgeOne Makers 專案設定（Node 22、無建置步驟、靜態輸出 public）
-├── public/.gitkeep               # EdgeOne 靜態輸出佔位目錄
-├── functions/                    # EdgeOne Edge Functions（邊緣快取 + 多上游故障切換）
-│   ├── _proxy.js                 # 核心請求轉發、快取策略、CORS 與上游鏈解析
-│   ├── index.js                  # 根路徑 `/` 處理
-│   ├── mirror.js                 # `/mirror` 狀態端點
-│   └── api/[[default]].js        # `/api/*` 路由轉發（不攔截 /.well-known/）
-└── vps/                          # 獨立 VPS 鏡像與離線 SQLite 引擎（零第三方依賴）
-    ├── db.mjs                    # SQLite (node:sqlite) + gzip 壓縮快照、本地分段與投票儲存
-    ├── sync.mjs                  # 可斷點續傳全庫同步器（強 ETag 304、限速、磁碟保護）
-    ├── import-csv.mjs            # 串流分片離線匯入 sponsorTimes.csv / lockCategories.csv / .zip
-    ├── server.mjs                # HTTP 服務、斷路器、SWR 快取與離線生存模式寫入
-    ├── install.sh                # Debian 12 / Linux 一鍵安裝腳本（相容 systemd 與無 init 容器）
-    └── test.mjs                  # node:test 單元與整合測試
+├── edgeone.json               # EdgeOne Makers 設定（Node 22、靜態輸出 public）
+├── public/.gitkeep
+├── functions/                 # EdgeOne Edge Functions
+│   ├── _proxy.js              # 轉發、快取策略、CORS 與上游鏈解析
+│   ├── index.js               # `/`
+│   ├── mirror.js              # `/mirror`
+│   └── api/[[default]].js     # `/api/*`
+└── vps/                       # 獨立 VPS 鏡像與本地 SQLite 引擎
+    ├── db.mjs                 # node:sqlite + gzip 快照、本地分段與投票
+    ├── sync.mjs               # 斷點續傳全庫同步（強 ETag 304、限速、磁碟保護）
+    ├── import-csv.mjs         # 串流匯入 sponsorTimes.csv / lockCategories.csv / .zip
+    ├── server.mjs             # HTTP 服務、斷路器、SWR 與離線寫入
+    ├── install.sh             # Linux 一鍵安裝腳本
+    └── test.mjs               # 單元與整合測試
 ```
 
-## 執行自動化測試
+執行測試：
 
 ```bash
 node --test vps/test.mjs
