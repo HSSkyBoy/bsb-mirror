@@ -80,16 +80,25 @@ function buildUpstreamHeaders(request) {
 
 async function fetchUpstream(origin, pathname, search, method, headers, body) {
 	const targetUrl = `${origin}${pathname}${search}`;
+	const controller =
+		typeof AbortController === "function" ? new AbortController() : null;
+	const timer = controller
+		? setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS)
+		: null;
 	const init = {
 		method,
 		headers,
 		redirect: "manual",
-		signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+		...(controller ? { signal: controller.signal } : {}),
 	};
 	if (body !== null && method !== "GET" && method !== "HEAD") {
 		init.body = body;
 	}
-	return fetch(targetUrl, init);
+	try {
+		return await fetch(targetUrl, init);
+	} finally {
+		if (timer !== null) clearTimeout(timer);
+	}
 }
 
 function buildClientResponse(upstreamRes, { method, cacheable, upstreamLabel }) {
