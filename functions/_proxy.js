@@ -136,10 +136,14 @@ export async function handleBsbRequest(context) {
 	const primary = getEnv(env, "BSB_PRIMARY_ORIGIN", DEFAULT_PRIMARY);
 	const fallback = getEnv(env, "BSB_FALLBACK_ORIGIN", DEFAULT_FALLBACK);
 
-	// 根路徑顯示精簡鏡像資訊，方便監控與確認節點狀態
+	// 根路徑直接跳轉至主站首頁
 	if (url.pathname === "/" || url.pathname === "") {
+		return Response.redirect(`${primary}/`, 302);
+	}
+
+	if (url.pathname === "/mirror" || url.pathname === "/mirror/") {
 		const info = {
-			service: "BilibiliSponsorBlock EdgeOne Mirror",
+			service: "BilibiliSponsorBlock NkBe Mirror",
 			host: url.hostname,
 			primary,
 			fallback,
