@@ -4,7 +4,8 @@ set -euo pipefail
 INSTALL_DIR="${INSTALL_DIR:-/opt/bsb-mirror}"
 PORT="${PORT:-9876}"
 HOST="${HOST:-0.0.0.0}"
-UPSTREAM_PRIMARY="${UPSTREAM_PRIMARY:-https://bsb.prts.cc}"
+UPSTREAM_PRIMARY="${UPSTREAM_PRIMARY:-}"
+NON_INTERACTIVE="${NON_INTERACTIVE:-0}"
 SYNC_RATE_PER_SEC="${SYNC_RATE_PER_SEC:-6}"
 SYNC_CONCURRENCY="${SYNC_CONCURRENCY:-2}"
 SYNC_INTERVAL_HOURS="${SYNC_INTERVAL_HOURS:-12}"
@@ -204,10 +205,51 @@ install_app_files() {
 	fi
 }
 
+prompt_upstream() {
+	if [ -f "${CONFIG_FILE}" ] || [ -n "${UPSTREAM_PRIMARY}" ] || [ "${NON_INTERACTIVE}" = "1" ]; then
+		UPSTREAM_PRIMARY="${UPSTREAM_PRIMARY%/}"
+		return 0
+	fi
+
+	if [ ! -r /dev/tty ]; then
+		log "No interactive TTY and UPSTREAM_PRIMARY not set; configuring standalone local-only mode."
+		return 0
+	fi
+
+	while true; do
+		local raw=""
+		printf '[bsb-mirror] Enter upstream server URL (e.g. https://your-upstream.example.com),\n' >/dev/tty
+		printf '             or press Enter for standalone local-only mode (no remote connection): ' >/dev/tty
+		IFS= read -r raw < /dev/tty || raw=""
+		# Trim whitespace and trailing slashes
+		raw="$(printf '%s' "${raw}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s:/*$::')"
+		if [ -z "${raw}" ]; then
+			log "No upstream configured; using standalone local-only mode."
+			UPSTREAM_PRIMARY=""
+			return 0
+		fi
+		case "${raw}" in
+			http://*|https://*)
+				UPSTREAM_PRIMARY="${raw}"
+				log "Configured user-supplied upstream: ${UPSTREAM_PRIMARY}"
+				return 0
+				;;
+			*)
+				warn "Upstream URL must start with http:// or https:// (or leave empty)."
+				;;
+		esac
+	done
+}
+
 write_config_if_missing() {
 	if [ -f "${CONFIG_FILE}" ]; then
 		log "Preserving existing ${CONFIG_FILE}"
 		return 0
+	fi
+
+	local sync_enabled="false"
+	if [ -n "${UPSTREAM_PRIMARY}" ]; then
+		sync_enabled="true"
 	fi
 
 	log "Creating ${CONFIG_FILE}..."
@@ -224,7 +266,7 @@ SERVE_STRATEGY=local-first
 CACHE_TTL_SEC=300
 KV_TTL_SEC=300
 SURVIVAL_WRITES=${SURVIVAL_WRITES}
-SYNC_ENABLED=true
+SYNC_ENABLED=${sync_enabled}
 SYNC_RATE_PER_SEC=${SYNC_RATE_PER_SEC}
 SYNC_CONCURRENCY=${SYNC_CONCURRENCY}
 SYNC_INTERVAL_HOURS=${SYNC_INTERVAL_HOURS}
@@ -529,6 +571,13 @@ start_and_verify() {
 }
 
 print_summary() {
+	local sync_note
+	if [ -n "${UPSTREAM_PRIMARY}" ]; then
+		sync_note="Background sync is streaming from user-configured upstream (${UPSTREAM_PRIMARY}) at ${SYNC_RATE_PER_SEC} req/s."
+	else
+		sync_note="Running in standalone local-only mode (no remote upstream configured). To add an upstream later, edit UPSTREAM_PRIMARY and SYNC_ENABLED=true in ${CONFIG_FILE} and run 'bsb-mirrorctl restart'."
+	fi
+
 	cat <<EOF
 
 ========================================================================
@@ -540,18 +589,17 @@ SQLite Data:  ${DATA_DIR}/bsb-mirror.sqlite
 Config File:  ${CONFIG_FILE}
 Control CLI:  bsb-mirrorctl {start|stop|restart|status|logs|sync|import <path>}
 
-Next Steps to make bsb.nkbe.top immune to primary outage:
+Next Steps:
 1. Expose port ${PORT} via HTTPS (recommended Caddy snippet):
-     vps-bsb.nkbe.top {
+     your-vps-domain.example.com {
          reverse_proxy 127.0.0.1:${PORT}
      }
-2. In Tencent EdgeOne Makers project settings for bsb.nkbe.top:
-   Set Environment Variable:
-     BSB_VPS_ORIGIN = https://vps-bsb.nkbe.top
-   (Optional) Set BSB_MIRROR_MODE = primary-first (default) or vps-first
-3. Background sync is now streaming all 65,536 hash prefixes politely at
-   ${SYNC_RATE_PER_SEC} req/s with strong ETag 304 support.
-   To seed immediately from a database.zip or CSV folder instead:
+2. (Optional) If using the EdgeOne Makers edge proxy (e.g. bsb.nkbe.top or your own domain):
+   Set Environment Variables in EdgeOne:
+     BSB_VPS_ORIGIN = https://your-vps-domain.example.com
+     BSB_PRIMARY_ORIGIN = https://your-upstream.example.com  (optional)
+3. ${sync_note}
+   To seed offline from a database.zip or CSV folder:
      bsb-mirrorctl import /path/to/database.zip
 ========================================================================
 EOF
@@ -561,6 +609,7 @@ main() {
 	check_system
 	ensure_node
 	install_app_files
+	prompt_upstream
 	write_config_if_missing
 	write_supervisor_and_ctl
 	configure_systemd_if_available

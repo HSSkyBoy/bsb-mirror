@@ -41,7 +41,7 @@ function getAvailableDiskMb(dirPath) {
 
 export function createSyncer({
 	db,
-	upstreamOrigin = "https://bsb.prts.cc",
+	upstreamOrigin = "",
 	ratePerSec = 6,
 	concurrency = 2,
 	intervalHours = 12,
@@ -120,6 +120,9 @@ export function createSyncer({
 	}
 
 	async function syncPrefix(endpoint, prefix4) {
+		if (!origin) {
+			throw new Error("UPSTREAM_PRIMARY is not configured");
+		}
 		const normalizedPrefix = prefix4.toLowerCase();
 		const existing = db.getPrefixSnapshot(endpoint, normalizedPrefix);
 		const headers = {
@@ -170,6 +173,7 @@ export function createSyncer({
 	}
 
 	async function syncKvEndpoints() {
+		if (!origin) return;
 		for (const kvPath of KV_SYNC_PATHS) {
 			if (stopped) return;
 			try {
@@ -330,6 +334,9 @@ export function createSyncer({
 		endIndex = TOTAL_PREFIXES - 1,
 		resumeFromMeta = false,
 	} = {}) {
+		if (!origin) {
+			throw new Error("UPSTREAM_PRIMARY is not configured");
+		}
 		const targetEndpoints =
 			endpoints ||
 			(syncSupplementary
@@ -354,6 +361,12 @@ export function createSyncer({
 	}
 
 	function start() {
+		if (!origin) {
+			logger.info?.(
+				"[sync] UPSTREAM_PRIMARY is empty; background remote sync disabled (standalone local mode).",
+			);
+			return Promise.resolve();
+		}
 		if (loopPromise) return loopPromise;
 		stopped = false;
 		loopPromise = (async () => {
@@ -413,7 +426,7 @@ function parseCliArgs(argv) {
 	const args = {
 		once: false,
 		dbPath: process.env.DB_PATH || path.join(process.env.DATA_DIR || "./data", "bsb-mirror.sqlite"),
-		upstream: process.env.UPSTREAM_PRIMARY || "https://bsb.prts.cc",
+		upstream: process.env.UPSTREAM_PRIMARY || "",
 		endpoint: null,
 		start: "0000",
 		end: "ffff",
@@ -443,6 +456,12 @@ const isCliEntry =
 
 if (isCliEntry) {
 	const args = parseCliArgs(process.argv.slice(2));
+	if (!args.upstream || !String(args.upstream).trim()) {
+		console.error(
+			"Error: UPSTREAM_PRIMARY is required. Pass --upstream <url> or set UPSTREAM_PRIMARY in config.env.",
+		);
+		process.exit(1);
+	}
 	const db = openMirrorDb(args.dbPath);
 	const syncer = createSyncer({
 		db,

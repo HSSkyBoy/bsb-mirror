@@ -1,8 +1,7 @@
-// BilibiliSponsorBlock EdgeOne Edge Mirror Proxy (bsb.nkbe.top)
-// 查詢介面於 EdgeOne 邊緣節點短時快取以降低中國大陸延遲，並支援多上游自動故障切換。
+// BilibiliSponsorBlock EdgeOne Edge Mirror Proxy
+// 查詢介面於 EdgeOne 邊緣節點短時快取以降低延遲，支援多上游故障切換。
+// 不內建任何預設上游網域，所有上游均須由部署者透過環境變數自行指定。
 
-const DEFAULT_PRIMARY = "https://bsb.prts.cc";
-const DEFAULT_FALLBACK = "https://bsb.mugendaimewtype.com";
 const DEFAULT_MULTI_CACHEABLE_TIMEOUT_MS = 3000;
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 5000;
 
@@ -53,7 +52,7 @@ function normalizeOrigin(raw) {
 	return raw.trim().replace(/\/+$/, "");
 }
 
-function getEnv(env, key, fallback) {
+function getEnv(env, key, fallback = "") {
 	const raw = env?.[key] ?? globalThis[key];
 	const normalized = normalizeOrigin(raw);
 	return normalized || fallback;
@@ -85,7 +84,7 @@ function corsHeaders(extra = {}) {
 		"Access-Control-Allow-Headers":
 			"*, Authorization, Content-Type, X-Ext-Version, X-SKIP-CACHE",
 		"Access-Control-Max-Age": "86400",
-		"X-BSB-Mirror": "nkbe-edgeone",
+		"X-BSB-Mirror": "bsb-edgeone-mirror",
 		...extra,
 	};
 }
@@ -104,9 +103,9 @@ export function resolveUpstreams(env, method = "GET", isHashRead = false) {
 		if (list.length > 0) return list;
 	}
 
-	const primary = getEnv(env, "BSB_PRIMARY_ORIGIN", DEFAULT_PRIMARY);
+	const primary = getEnv(env, "BSB_PRIMARY_ORIGIN", "");
 	const vps = getEnv(env, "BSB_VPS_ORIGIN", "");
-	const fallback = getEnv(env, "BSB_FALLBACK_ORIGIN", DEFAULT_FALLBACK);
+	const fallback = getEnv(env, "BSB_FALLBACK_ORIGIN", "");
 	const mode = getRawEnv(env, "BSB_MIRROR_MODE", "primary-first").toLowerCase();
 	const writePrimaryFirst =
 		getRawEnv(env, "BSB_WRITE_PRIMARY_FIRST", "true").toLowerCase() !== "false";
@@ -250,21 +249,53 @@ export async function handleBsbRequest(context) {
 		});
 	}
 
-	const primary = getEnv(env, "BSB_PRIMARY_ORIGIN", DEFAULT_PRIMARY);
+	const primary = getEnv(env, "BSB_PRIMARY_ORIGIN", "");
+	const rootRedirect = getEnv(env, "BSB_ROOT_REDIRECT", "");
 	const vpsOrigin = getEnv(env, "BSB_VPS_ORIGIN", "");
 	const mode = getRawEnv(env, "BSB_MIRROR_MODE", "primary-first").toLowerCase();
 
-	// 根路徑直接跳轉至主站首頁
 	if (url.pathname === "/" || url.pathname === "") {
-		return Response.redirect(`${primary}/`, 302);
+		const redirectTarget = rootRedirect || (primary ? `${primary}/` : "");
+		if (redirectTarget) {
+			return Response.redirect(redirectTarget, 302);
+		}
+		const upstreams = resolveUpstreams(env, "GET", true);
+		return new Response(
+			method === "HEAD"
+				? null
+				: JSON.stringify(
+						{
+							service: "BSB Edge Mirror Proxy",
+							host: url.hostname,
+							configured: upstreams.length > 0,
+							upstreams,
+							...(upstreams.length === 0
+								? {
+										hint: "Set BSB_PRIMARY_ORIGIN, BSB_VPS_ORIGIN, or BSB_UPSTREAMS in environment variables.",
+									}
+								: {}),
+						},
+						null,
+						2,
+					),
+			{
+				status: 200,
+				headers: {
+					"Content-Type": "application/json; charset=utf-8",
+					"Cache-Control": "no-store",
+					...corsHeaders(),
+				},
+			},
+		);
 	}
 
 	if (url.pathname === "/mirror" || url.pathname === "/mirror/") {
 		const upstreams = resolveUpstreams(env, "GET", true);
 		const info = {
-			service: "BilibiliSponsorBlock NkBe Mirror",
+			service: "BSB Edge Mirror Proxy",
 			host: url.hostname,
 			mode,
+			configured: upstreams.length > 0,
 			upstreams,
 			hasIndependentVps: Boolean(vpsOrigin),
 			endpoints: {
@@ -290,6 +321,26 @@ export async function handleBsbRequest(context) {
 	const cacheable = isCacheableRead(method, url.pathname);
 	const skipCache = hasSkipCacheHeader(request);
 	const upstreams = resolveUpstreams(env, method, cacheable);
+
+	if (upstreams.length === 0) {
+		return new Response(
+			JSON.stringify({
+				ok: false,
+				error: "upstream_not_configured",
+				detail:
+					"Set BSB_PRIMARY_ORIGIN, BSB_VPS_ORIGIN, or BSB_UPSTREAMS in environment variables.",
+			}),
+			{
+				status: 503,
+				headers: {
+					"Content-Type": "application/json; charset=utf-8",
+					"Cache-Control": "no-store",
+					...corsHeaders(),
+				},
+			},
+		);
+	}
+
 	const timeoutMs = getUpstreamTimeoutMs(env, cacheable, upstreams.length);
 	const upstreamHeaders = buildUpstreamHeaders(request);
 	const body =

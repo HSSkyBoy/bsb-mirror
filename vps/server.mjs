@@ -26,7 +26,7 @@ function corsHeaders(extra = {}) {
 		"Access-Control-Allow-Headers":
 			"*, Authorization, Content-Type, X-Ext-Version, X-SKIP-CACHE",
 		"Access-Control-Max-Age": "86400",
-		"X-BSB-Mirror": "nkbe-vps",
+		"X-BSB-Mirror": "bsb-vps-mirror",
 		...extra,
 	};
 }
@@ -96,12 +96,11 @@ export function createMirrorServer(options = {}) {
 	const host = options.host ?? process.env.HOST ?? "0.0.0.0";
 	const port = Number(options.port ?? process.env.PORT ?? 9876);
 	const upstreamPrimary = String(
-		options.upstreamPrimary ||
-			process.env.UPSTREAM_PRIMARY ||
-			"https://bsb.prts.cc",
+		options.upstreamPrimary ?? process.env.UPSTREAM_PRIMARY ?? "",
 	)
 		.trim()
 		.replace(/\/+$/, "");
+	const hasUpstream = Boolean(upstreamPrimary);
 	const upstreamTimeoutMs = Number(
 		options.upstreamTimeoutMs ?? process.env.UPSTREAM_TIMEOUT_MS ?? 5000,
 	);
@@ -135,10 +134,12 @@ export function createMirrorServer(options = {}) {
 	const inflightPrefixFetch = new Map();
 
 	function isUpstreamBlocked() {
+		if (!hasUpstream) return true;
 		return Date.now() < breaker.openUntil;
 	}
 
 	function isUpstreamHealthy() {
+		if (!hasUpstream) return false;
 		return !isUpstreamBlocked() && breaker.consecutiveFailures < 3;
 	}
 
@@ -171,6 +172,9 @@ export function createMirrorServer(options = {}) {
 	}
 
 	async function fetchFromUpstream(pathnameAndSearch, init = {}) {
+		if (!hasUpstream) {
+			throw new Error("Upstream is not configured");
+		}
 		const controller = new AbortController();
 		const timer = setTimeout(() => controller.abort(), upstreamTimeoutMs);
 		if (typeof timer.unref === "function") timer.unref();
@@ -196,6 +200,7 @@ export function createMirrorServer(options = {}) {
 	}
 
 	const probeTimer = setInterval(async () => {
+		if (!hasUpstream) return;
 		if (!isUpstreamBlocked() && breaker.consecutiveFailures === 0) return;
 		try {
 			const controller = new AbortController();
@@ -945,7 +950,8 @@ export function createMirrorServer(options = {}) {
 			db: 47,
 			startTime,
 			hostname: os.hostname(),
-			upstreamPrimary,
+			upstreamConfigured: hasUpstream,
+			upstreamPrimary: upstreamPrimary || null,
 			upstreamHealthy: isUpstreamHealthy(),
 			survivalMode: isSurvivalMode(),
 			serveStrategy,
@@ -1013,7 +1019,8 @@ export function createMirrorServer(options = {}) {
 							? "local-survival"
 							: "disabled"
 						: "upstream-proxy",
-					dataSource: "mirror",
+					dataSource: hasUpstream ? "mirror" : "local",
+					upstreamConfigured: hasUpstream,
 					upstreamHealthy: !survival,
 					survivalMode: survival,
 					cidReplacement: {
@@ -1225,8 +1232,12 @@ export function createMirrorServer(options = {}) {
 				resolve();
 			});
 		});
-		if (syncEnabled) {
+		if (syncEnabled && hasUpstream) {
 			syncer.start();
+		} else if (!hasUpstream) {
+			logger.info?.(
+				"[bsb-mirror] No UPSTREAM_PRIMARY configured; running in standalone local-only mode.",
+			);
 		}
 		return server.address();
 	}

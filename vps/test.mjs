@@ -200,9 +200,109 @@ test("EdgeOne _proxy.js: caching, no-store on /api/update and X-SKIP-CACHE, 304,
 		assert.equal(resMirror.status, 200);
 		const mirrorJson = await resMirror.json();
 		assert.equal(mirrorJson.hasIndependentVps, true);
+		assert.equal(mirrorJson.configured, true);
 		assert.equal(mirrorJson.upstreams.length, 3);
 	} finally {
 		globalThis.fetch = origFetch;
+	}
+});
+
+test("EdgeOne _proxy.js: empty env makes zero outbound fetch calls and returns 503 upstream_not_configured", async () => {
+	const origFetch = globalThis.fetch;
+	let fetchCalls = 0;
+	globalThis.fetch = async () => {
+		fetchCalls += 1;
+		throw new Error("Should not fetch when upstream is unconfigured");
+	};
+
+	try {
+		assert.deepEqual(resolveUpstreams({}, "GET", true), []);
+
+		const resRoot = await handleBsbRequest({
+			request: new Request("https://mirror.example/"),
+			env: {},
+		});
+		assert.equal(resRoot.status, 200);
+		const rootJson = await resRoot.json();
+		assert.equal(rootJson.configured, false);
+
+		const resMirror = await handleBsbRequest({
+			request: new Request("https://mirror.example/mirror"),
+			env: {},
+		});
+		assert.equal(resMirror.status, 200);
+		assert.equal((await resMirror.json()).configured, false);
+
+		const resApi = await handleBsbRequest({
+			request: new Request("https://mirror.example/api/skipSegments/0000"),
+			env: {},
+		});
+		assert.equal(resApi.status, 503);
+		assert.equal((await resApi.json()).error, "upstream_not_configured");
+		assert.equal(fetchCalls, 0);
+	} finally {
+		globalThis.fetch = origFetch;
+	}
+});
+
+test("VPS server & syncer: empty UPSTREAM_PRIMARY runs 100% standalone with zero outbound fetch calls", async () => {
+	const tmpDir = makeTempDir("bsb-standalone-");
+	let fetchCalls = 0;
+	const countingFetch = async () => {
+		fetchCalls += 1;
+		throw new Error("Should not perform outbound fetch in standalone mode");
+	};
+
+	const mirror = createMirrorServer({
+		host: "127.0.0.1",
+		port: 0,
+		dataDir: tmpDir,
+		upstreamPrimary: "",
+		syncEnabled: true,
+		fetchImpl: countingFetch,
+	});
+
+	try {
+		const addr = await mirror.start();
+		const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+		const rReady = await fetch(`${baseUrl}/api/ready`);
+		assert.equal(rReady.status, 200);
+
+		const cap = await (await fetch(`${baseUrl}/api/capabilities`)).json();
+		assert.equal(cap.upstreamConfigured, false);
+		assert.equal(cap.dataSource, "local");
+		assert.equal(cap.writePolicy, "local-survival");
+
+		const bv = "BV1StandaloneOnly";
+		const prefix4 = sha256Hex(bv).slice(0, 4);
+		const postRes = await fetch(`${baseUrl}/api/skipSegments`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({
+				videoID: bv,
+				cid: "12345",
+				segments: [{ segment: [5, 20], category: "sponsor", actionType: "skip" }],
+			}),
+		});
+		assert.equal(postRes.status, 200);
+
+		const list = await (await fetch(`${baseUrl}/api/skipSegments/${prefix4}`)).json();
+		assert.equal(list.length, 1);
+		assert.equal(list[0].videoID, bv);
+
+		// Syncer with empty upstreamOrigin does not fetch on start() and rejects runPass()
+		const syncer = createSyncer({
+			db: mirror.db,
+			upstreamOrigin: "",
+			fetchImpl: countingFetch,
+		});
+		await syncer.start();
+		await assert.rejects(() => syncer.runPass(), /UPSTREAM_PRIMARY is not configured/);
+		assert.equal(fetchCalls, 0);
+	} finally {
+		await mirror.close();
+		removeDir(tmpDir);
 	}
 });
 
