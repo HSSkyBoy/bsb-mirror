@@ -1,0 +1,564 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { handleBsbRequest, resolveUpstreams } from "../functions/_proxy.js";
+import { openMirrorDb, sha256Hex } from "./db.mjs";
+import { importFromPath } from "./import-csv.mjs";
+import { createMirrorServer } from "./server.mjs";
+import { createSyncer } from "./sync.mjs";
+
+function makeTempDir(prefix = "bsb-test-") {
+	return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function removeDir(dir) {
+	try {
+		fs.rmSync(dir, { recursive: true, force: true });
+	} catch {
+		// ignore cleanup failure
+	}
+}
+
+async function startHttpMock(handler) {
+	const server = http.createServer(handler);
+	await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+	const addr = server.address();
+	return {
+		server,
+		url: `http://127.0.0.1:${addr.port}`,
+		close: () => new Promise((resolve) => server.close(() => resolve())),
+	};
+}
+
+test("EdgeOne _proxy.js: resolveUpstreams supports primary-first, vps-first, and BSB_UPSTREAMS", () => {
+	const primaryFirst = resolveUpstreams(
+		{
+			BSB_PRIMARY_ORIGIN: "https://primary.test/",
+			BSB_VPS_ORIGIN: "https://vps.test/",
+			BSB_FALLBACK_ORIGIN: "https://fallback.test/",
+		},
+		"GET",
+		true,
+	);
+	assert.deepEqual(primaryFirst, [
+		{ label: "primary", origin: "https://primary.test" },
+		{ label: "vps", origin: "https://vps.test" },
+		{ label: "fallback", origin: "https://fallback.test" },
+	]);
+
+	const vpsFirstRead = resolveUpstreams(
+		{
+			BSB_PRIMARY_ORIGIN: "https://primary.test",
+			BSB_VPS_ORIGIN: "https://vps.test",
+			BSB_FALLBACK_ORIGIN: "https://fallback.test",
+			BSB_MIRROR_MODE: "vps-first",
+		},
+		"GET",
+		true,
+	);
+	assert.equal(vpsFirstRead[0].label, "vps");
+	assert.equal(vpsFirstRead[1].label, "primary");
+
+	const vpsFirstWrite = resolveUpstreams(
+		{
+			BSB_PRIMARY_ORIGIN: "https://primary.test",
+			BSB_VPS_ORIGIN: "https://vps.test",
+			BSB_FALLBACK_ORIGIN: "https://fallback.test",
+			BSB_MIRROR_MODE: "vps-first",
+		},
+		"POST",
+		false,
+	);
+	assert.equal(vpsFirstWrite[0].label, "primary");
+	assert.equal(vpsFirstWrite[1].label, "vps");
+
+	const customList = resolveUpstreams(
+		{ BSB_UPSTREAMS: "https://a.test/, https://b.test, https://a.test" },
+		"GET",
+		true,
+	);
+	assert.deepEqual(customList, [
+		{ label: "upstream-1", origin: "https://a.test" },
+		{ label: "upstream-2", origin: "https://b.test" },
+	]);
+});
+
+test("EdgeOne _proxy.js: caching, no-store on /api/update and X-SKIP-CACHE, 304, /mirror, and failover", async () => {
+	const origFetch = globalThis.fetch;
+	const calls = [];
+	const env = {
+		BSB_PRIMARY_ORIGIN: "https://primary.example",
+		BSB_VPS_ORIGIN: "https://vps.example",
+		BSB_FALLBACK_ORIGIN: "https://fallback.example",
+		BSB_UPSTREAM_TIMEOUT_MS: "100",
+	};
+
+	try {
+		let mode = "normal";
+		globalThis.fetch = async (url, init) => {
+			calls.push({ url, method: init.method });
+			if (url.startsWith("https://primary.example")) {
+				if (mode === "primary-502") {
+					return new Response("bad gateway", { status: 502 });
+				}
+				if (mode === "primary-timeout") {
+					return new Promise((_, reject) => {
+						init.signal.addEventListener("abort", () => {
+							const err = new Error("Aborted");
+							err.name = "AbortError";
+							reject(err);
+						});
+					});
+				}
+				if (url.includes("/api/update")) {
+					return new Response(JSON.stringify({ version: "1.0" }), {
+						status: 200,
+						headers: { "content-type": "application/json" },
+					});
+				}
+				if (init.headers.get("if-none-match") === '"etag-1"') {
+					return new Response(null, {
+						status: 304,
+						headers: { etag: '"etag-1"' },
+					});
+				}
+				return new Response(JSON.stringify([{ videoID: "BV1xx", segments: [] }]), {
+					status: 200,
+					headers: { "content-type": "application/json", etag: '"etag-1"' },
+				});
+			}
+			if (url.startsWith("https://vps.example")) {
+				return new Response(JSON.stringify([{ videoID: "BV1vps", segments: [] }]), {
+					status: 200,
+					headers: { "content-type": "application/json" },
+				});
+			}
+			return new Response("unexpected", { status: 500 });
+		};
+
+		// 1. Cacheable skipSegments gets stale-if-error=86400
+		const res1 = await handleBsbRequest({
+			request: new Request("https://bsb.nkbe.top/api/skipSegments/0000"),
+			env,
+		});
+		assert.equal(res1.status, 200);
+		assert.equal(res1.headers.get("X-BSB-Upstream"), "primary");
+		assert.match(res1.headers.get("Cache-Control"), /stale-if-error=86400/);
+
+		// 2. /api/update stays no-store
+		const resUpdate = await handleBsbRequest({
+			request: new Request("https://bsb.nkbe.top/api/update"),
+			env,
+		});
+		assert.equal(resUpdate.headers.get("Cache-Control"), "no-store");
+
+		// 3. X-SKIP-CACHE forces no-store
+		const resSkipCache = await handleBsbRequest({
+			request: new Request("https://bsb.nkbe.top/api/skipSegments/0000", {
+				headers: { "X-SKIP-CACHE": "1" },
+			}),
+			env,
+		});
+		assert.equal(resSkipCache.headers.get("Cache-Control"), "no-store");
+
+		// 4. 304 preserves ETag
+		const res304 = await handleBsbRequest({
+			request: new Request("https://bsb.nkbe.top/api/skipSegments/0000", {
+				headers: { "If-None-Match": '"etag-1"' },
+			}),
+			env,
+		});
+		assert.equal(res304.status, 304);
+		assert.equal(res304.headers.get("etag"), '"etag-1"');
+
+		// 5. Primary 502 fails over to VPS
+		mode = "primary-502";
+		const resFailover502 = await handleBsbRequest({
+			request: new Request("https://bsb.nkbe.top/api/skipSegments/0000"),
+			env,
+		});
+		assert.equal(resFailover502.status, 200);
+		assert.equal(resFailover502.headers.get("X-BSB-Upstream"), "vps");
+
+		// 6. Primary timeout fails over to VPS
+		mode = "primary-timeout";
+		const resFailoverTimeout = await handleBsbRequest({
+			request: new Request("https://bsb.nkbe.top/api/skipSegments/0000"),
+			env,
+		});
+		assert.equal(resFailoverTimeout.status, 200);
+		assert.equal(resFailoverTimeout.headers.get("X-BSB-Upstream"), "vps");
+
+		// 7. /mirror info
+		const resMirror = await handleBsbRequest({
+			request: new Request("https://bsb.nkbe.top/mirror"),
+			env,
+		});
+		assert.equal(resMirror.status, 200);
+		const mirrorJson = await resMirror.json();
+		assert.equal(mirrorJson.hasIndependentVps, true);
+		assert.equal(mirrorJson.upstreams.length, 3);
+	} finally {
+		globalThis.fetch = origFetch;
+	}
+});
+
+test("VPS server: online read-through caching, filtering, survival outage mode, writes & votes", async () => {
+	const tmpDir = makeTempDir("bsb-vps-");
+	const bv1 = "BV1TestVideoAlpha";
+	const bv2 = "BV1TestVideoBeta";
+	const hash1 = sha256Hex(bv1);
+	const prefix4 = hash1.slice(0, 4);
+
+	// Find a second video sharing the same prefix4? Not needed if we craft mock response for prefix4,
+	// and use hash1's first 6 chars for exact >4 char prefix filter test.
+	const mockData = {
+		skipSegments: [
+			{
+				videoID: bv1,
+				segments: [
+					{
+						cid: "1001",
+						category: "sponsor",
+						actionType: "skip",
+						segment: [10, 25],
+						UUID: "a".repeat(65),
+						videoDuration: 120,
+						locked: 0,
+						votes: 2,
+						description: "ad",
+					},
+					{
+						cid: "1002",
+						category: "intro",
+						actionType: "skip",
+						segment: [0, 8],
+						UUID: "b".repeat(65),
+						videoDuration: 120,
+						locked: 0,
+						votes: 0,
+						description: "op",
+					},
+				],
+			},
+			{
+				videoID: bv2,
+				segments: [
+					{
+						cid: "2001",
+						category: "sponsor",
+						actionType: "skip",
+						segment: [5, 15],
+						UUID: "c".repeat(65),
+						videoDuration: 90,
+						locked: 0,
+						votes: 0,
+						description: "other",
+					},
+				],
+			},
+		],
+		videoLabels: [{ videoID: bv1, segments: [{ category: "exclusive_access" }] }],
+		lockCategories: [
+			{
+				videoID: bv1,
+				hash: hash1,
+				reason: "locked",
+				categories: ["sponsor"],
+				actionTypes: ["skip"],
+			},
+		],
+		portVideo: [
+			{
+				bvID: bv1,
+				cid: "1001",
+				ytbID: "dQw4w9WgXcQ",
+				UUID: "d".repeat(65),
+				votes: 3,
+				locked: 0,
+			},
+		],
+	};
+
+	const upstream = await startHttpMock((req, res) => {
+		const url = new URL(req.url, "http://127.0.0.1");
+		res.setHeader("content-type", "application/json; charset=utf-8");
+		if (url.pathname === `/api/skipSegments/${prefix4}`) {
+			res.end(JSON.stringify(mockData.skipSegments));
+		} else if (url.pathname === `/api/videoLabels/${prefix4}`) {
+			res.end(JSON.stringify(mockData.videoLabels));
+		} else if (url.pathname === `/api/lockCategories/${prefix4}`) {
+			res.end(JSON.stringify(mockData.lockCategories));
+		} else if (url.pathname === `/api/portVideo/${prefix4}`) {
+			res.end(JSON.stringify(mockData.portVideo));
+		} else if (url.pathname === "/api/overview") {
+			res.end(JSON.stringify({ apiVersion: 1, totals: { segments: 3 } }));
+		} else if (url.pathname === "/api/ready") {
+			res.end("OK");
+		} else {
+			res.statusCode = 404;
+			res.end("Not Found");
+		}
+	});
+
+	const mirror = createMirrorServer({
+		host: "127.0.0.1",
+		port: 0,
+		dataDir: tmpDir,
+		upstreamPrimary: upstream.url,
+		syncEnabled: false,
+		probeIntervalMs: 60_000,
+	});
+
+	try {
+		const addr = await mirror.start();
+		const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+		// Online read-through populates SQLite cache
+		const rSkip = await fetch(`${baseUrl}/api/skipSegments/${prefix4}`);
+		assert.equal(rSkip.status, 200);
+		assert.equal(rSkip.headers.get("X-BSB-Data-Source"), "upstream-live");
+		const skipList = await rSkip.json();
+		assert.equal(skipList.length, 2);
+
+		assert.equal((await fetch(`${baseUrl}/api/videoLabels/${prefix4}`)).status, 200);
+		assert.equal((await fetch(`${baseUrl}/api/lockCategories/${prefix4}`)).status, 200);
+		assert.equal((await fetch(`${baseUrl}/api/portVideo/${prefix4}`)).status, 200);
+		assert.equal((await fetch(`${baseUrl}/api/overview`)).status, 200);
+
+		// Test >4 hex char filtering & category/cid filtering
+		const rLongPrefix = await fetch(
+			`${baseUrl}/api/skipSegments/${hash1.slice(0, 8)}?categories=${encodeURIComponent('["sponsor"]')}`,
+		);
+		assert.equal(rLongPrefix.status, 200);
+		assert.equal(rLongPrefix.headers.get("X-BSB-Data-Source"), "local-sqlite");
+		const longJson = await rLongPrefix.json();
+		assert.equal(longJson.length, 1);
+		assert.equal(longJson[0].videoID, bv1);
+		assert.equal(longJson[0].segments.length, 1);
+		assert.equal(longJson[0].segments[0].category, "sponsor");
+
+		// Test ?videoID=&cid=
+		const rByVideo = await fetch(`${baseUrl}/api/skipSegments?videoID=${bv1}&cid=1002`);
+		assert.equal(rByVideo.status, 200);
+		const byVideoJson = await rByVideo.json();
+		assert.equal(byVideoJson.length, 1);
+		assert.equal(byVideoJson[0].category, "intro");
+
+		// NOW KILL UPSTREAM COMPLETELY!
+		await upstream.close();
+
+		// /api/ready stays 200
+		const rReady = await fetch(`${baseUrl}/api/ready`);
+		assert.equal(rReady.status, 200);
+
+		// Cached endpoints stay 200
+		assert.equal((await fetch(`${baseUrl}/api/skipSegments/${prefix4}`)).status, 200);
+		assert.equal((await fetch(`${baseUrl}/api/videoLabels?videoID=${bv1}`)).status, 200);
+		const rLock = await fetch(`${baseUrl}/api/lockCategories?videoID=${bv1}`);
+		assert.equal(rLock.status, 200);
+		assert.deepEqual((await rLock.json()).categories, ["sponsor"]);
+		assert.equal((await fetch(`${baseUrl}/api/portVideo?videoID=${bv1}&cid=1001`)).status, 200);
+		const rOverview = await fetch(`${baseUrl}/api/overview`);
+		assert.equal(rOverview.status, 200);
+		assert.deepEqual(await rOverview.json(), { apiVersion: 1, totals: { segments: 3 } });
+
+		// Survival write: POST /api/skipSegments when primary is dead
+		const postRes = await fetch(`${baseUrl}/api/skipSegments`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({
+				videoID: bv1,
+				cid: "1001",
+				userID: "local-test-user-id-1234567890123456",
+				videoDuration: 120,
+				segments: [
+					{
+						segment: [40, 55],
+						category: "selfpromo",
+						actionType: "skip",
+						description: "survival write",
+					},
+				],
+			}),
+		});
+		assert.equal(postRes.status, 200);
+		const created = await postRes.json();
+		assert.equal(created.length, 1);
+		assert.match(created[0].UUID, /^[a-f0-9]{65}$/);
+
+		// Immediately visible in GET /api/skipSegments?videoID= and /:prefix
+		const rAfterWrite = await fetch(`${baseUrl}/api/skipSegments?videoID=${bv1}`);
+		const segsAfterWrite = await rAfterWrite.json();
+		assert.ok(segsAfterWrite.some((s) => s.UUID === created[0].UUID && s.category === "selfpromo"));
+
+		// Survival vote: downvote segment b* twice -> votes = -2 -> hidden
+		const voteTarget = "b".repeat(65);
+		assert.equal(
+			(
+				await fetch(`${baseUrl}/api/voteOnSponsorTime?UUID=${voteTarget}&type=0`, {
+					method: "POST",
+				})
+			).status,
+			200,
+		);
+		assert.equal(
+			(
+				await fetch(`${baseUrl}/api/voteOnSponsorTime?UUID=${voteTarget}&type=0`, {
+					method: "POST",
+				})
+			).status,
+			200,
+		);
+		const segsAfterDownvote = await (
+			await fetch(`${baseUrl}/api/skipSegments?videoID=${bv1}`)
+		).json();
+		assert.equal(
+			segsAfterDownvote.some((s) => s.UUID === voteTarget),
+			false,
+		);
+
+		// Survival viewed telemetry
+		assert.equal(
+			(
+				await fetch(`${baseUrl}/api/viewedVideoSponsorTime?UUID=${created[0].UUID}`, {
+					method: "POST",
+				})
+			).status,
+			200,
+		);
+
+		// Capabilities reports survival mode after upstream errors
+		const cap = await (await fetch(`${baseUrl}/api/capabilities`)).json();
+		assert.equal(cap.role, "mirror");
+		assert.equal(cap.readOnly, false);
+	} finally {
+		await mirror.close();
+		await upstream.close().catch(() => {});
+		removeDir(tmpDir);
+	}
+});
+
+test("Syncer: strips weak W/ prefix on ETag so upstream returns 304 Not Modified", async () => {
+	const tmpDir = makeTempDir("bsb-sync-");
+	const db = openMirrorDb(path.join(tmpDir, "sync.sqlite"));
+	const receivedIfNoneMatch = [];
+
+	const upstream = await startHttpMock((req, res) => {
+		const url = new URL(req.url, "http://127.0.0.1");
+		const inm = req.headers["if-none-match"] || null;
+		if (url.pathname === "/api/skipSegments/0000") {
+			receivedIfNoneMatch.push(inm);
+			if (inm === '"skipSegmentsHash;0000;YouTube;999;sig"') {
+				res.statusCode = 304;
+				res.setHeader("etag", '"skipSegmentsHash;0000;YouTube;999;sig"');
+				res.end();
+				return;
+			}
+			res.setHeader("content-type", "application/json");
+			res.setHeader("etag", 'W/"skipSegmentsHash;0000;YouTube;999;sig"');
+			res.end(JSON.stringify([{ videoID: "BV1000", segments: [] }]));
+			return;
+		}
+		res.setHeader("content-type", "application/json");
+		res.end("{}");
+	});
+
+	try {
+		const syncer = createSyncer({
+			db,
+			upstreamOrigin: upstream.url,
+			ratePerSec: 100,
+			concurrency: 1,
+			syncSupplementary: false,
+		});
+
+		await syncer.runPass({ endpoints: ["skipSegments"], startIndex: 0, endIndex: 1 });
+		await syncer.runPass({ endpoints: ["skipSegments"], startIndex: 0, endIndex: 1 });
+
+		assert.equal(receivedIfNoneMatch[0], null);
+		assert.equal(
+			receivedIfNoneMatch[1],
+			'"skipSegmentsHash;0000;YouTube;999;sig"',
+		);
+		const stats = db.getStats();
+		assert.equal(Number(stats.meta.sync_304_count), 1);
+	} finally {
+		db.close();
+		await upstream.close();
+		removeDir(tmpDir);
+	}
+});
+
+test("Offline CSV importer: seeds SQLite from sponsorTimes.csv and lockCategories.csv with zero upstream", async () => {
+	const tmpDir = makeTempDir("bsb-import-");
+	const csvDir = path.join(tmpDir, "csv");
+	const dataDir = path.join(tmpDir, "data");
+	fs.mkdirSync(csvDir, { recursive: true });
+
+	const bvVis = "BV1CsvVisible";
+	const bvHidden = "BV1CsvHidden";
+	const prefixVis = sha256Hex(bvVis).slice(0, 4);
+
+	fs.writeFileSync(
+		path.join(csvDir, "sponsorTimes.csv"),
+		[
+			"videoID,cid,startTime,endTime,votes,locked,UUID,userID,timeSubmitted,views,category,actionType,service,videoDuration,hidden,shadowHidden,hashedVideoID,description",
+			`${bvVis},777,12.5,33.0,5,0,${"e".repeat(65)},user1,1700000000000,10,sponsor,skip,YouTube,300,0,0,${sha256Hex(bvVis)},"quoted, desc"`,
+			`${bvHidden},888,1.0,5.0,-3,0,${"f".repeat(65)},user2,1700000000000,1,sponsor,skip,YouTube,100,0,0,${sha256Hex(bvHidden)},downvoted`,
+			`${bvVis},777,40.0,50.0,1,0,${"1".repeat(65)},user3,1700000000000,2,intro,skip,YouTube,300,1,0,${sha256Hex(bvVis)},hidden`,
+		].join("\n"),
+		"utf8",
+	);
+
+	fs.writeFileSync(
+		path.join(csvDir, "lockCategories.csv"),
+		[
+			"videoID,category,actionType,reason,hashedVideoID",
+			`${bvVis},sponsor,skip,all marked,${sha256Hex(bvVis)}`,
+		].join("\n"),
+		"utf8",
+	);
+
+	const db = openMirrorDb(path.join(dataDir, "bsb-mirror.sqlite"));
+	const summary = await importFromPath(csvDir, db);
+	assert.equal(summary.segmentsImported, 1);
+	assert.equal(summary.locksImported, 1);
+	db.close();
+
+	// Start server pointing to an unreachable upstream port and verify imported data serves 200
+	const mirror = createMirrorServer({
+		host: "127.0.0.1",
+		port: 0,
+		dataDir,
+		upstreamPrimary: "http://127.0.0.1:1",
+		upstreamTimeoutMs: 200,
+		syncEnabled: false,
+	});
+
+	try {
+		const addr = await mirror.start();
+		const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+		const rSeg = await fetch(`${baseUrl}/api/skipSegments/${prefixVis}`);
+		assert.equal(rSeg.status, 200);
+		const segJson = await rSeg.json();
+		assert.equal(segJson.length, 1);
+		assert.equal(segJson[0].videoID, bvVis);
+		assert.equal(segJson[0].segments[0].description, "quoted, desc");
+
+		const rByVid = await fetch(`${baseUrl}/api/skipSegments?videoID=${bvVis}`);
+		assert.equal(rByVid.status, 200);
+		assert.equal((await rByVid.json()).length, 1);
+
+		const rLock = await fetch(`${baseUrl}/api/lockCategories?videoID=${bvVis}`);
+		assert.equal(rLock.status, 200);
+		assert.deepEqual((await rLock.json()).categories, ["sponsor"]);
+	} finally {
+		await mirror.close();
+		removeDir(tmpDir);
+	}
+});
