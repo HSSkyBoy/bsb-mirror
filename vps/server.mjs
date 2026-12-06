@@ -949,6 +949,7 @@ export function createMirrorServer(options = {}) {
 			role: "mirror",
 			db: 47,
 			startTime,
+			loadavg: os.loadavg().slice(1),
 			hostname: os.hostname(),
 			upstreamConfigured: hasUpstream,
 			upstreamPrimary: upstreamPrimary || null,
@@ -1049,10 +1050,29 @@ export function createMirrorServer(options = {}) {
 			const statusObj = buildStatusPayload();
 			const field = pathname.slice("/api/status/".length);
 			if (field && Object.prototype.hasOwnProperty.call(statusObj, field)) {
+				const value = statusObj[field];
+				if (field === "uptime") {
+					return sendText(
+						res,
+						200,
+						Number(value).toFixed(3),
+						{ "X-BSB-Data-Source": "mirror-status" },
+						isHead,
+					);
+				}
+				if (value === null || typeof value !== "object") {
+					return sendText(
+						res,
+						200,
+						JSON.stringify(value),
+						{ "X-BSB-Data-Source": "mirror-status" },
+						isHead,
+					);
+				}
 				return sendJson(
 					res,
 					200,
-					statusObj[field],
+					value,
 					{ "X-BSB-Data-Source": "mirror-status" },
 					isHead,
 				);

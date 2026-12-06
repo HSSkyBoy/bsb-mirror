@@ -51,19 +51,19 @@ Client / BiliFlashDrop
 互動安裝（問到上游網址時直接按 Enter 留空，就會以純本地離線模式安裝）：
 
 ```bash
-curl -fsSL [https://raw.githubusercontent.com/HSSkyBoy/bsb-mirror/main/vps/install.sh](https://raw.githubusercontent.com/HSSkyBoy/bsb-mirror/main/vps/install.sh) | bash
+curl -fsSL https://raw.githubusercontent.com/HSSkyBoy/bsb-mirror/main/vps/install.sh | bash
 ```
 
 若要直接帶參數非互動安裝：
 
 ```bash
 # 純本地離線模式
-NON_INTERACTIVE=1 PORT=9876 \
-  curl -fsSL [https://raw.githubusercontent.com/HSSkyBoy/bsb-mirror/main/vps/install.sh](https://raw.githubusercontent.com/HSSkyBoy/bsb-mirror/main/vps/install.sh) | bash
+curl -fsSL https://raw.githubusercontent.com/HSSkyBoy/bsb-mirror/main/vps/install.sh \
+  | NON_INTERACTIVE=1 PORT=9876 bash
 
 # 對接自行指定的上游
-UPSTREAM_PRIMARY="[https://your-upstream.example.com](https://your-upstream.example.com)" PORT=9876 \
-  curl -fsSL [https://raw.githubusercontent.com/HSSkyBoy/bsb-mirror/main/vps/install.sh](https://raw.githubusercontent.com/HSSkyBoy/bsb-mirror/main/vps/install.sh) | bash
+curl -fsSL https://raw.githubusercontent.com/HSSkyBoy/bsb-mirror/main/vps/install.sh \
+  | UPSTREAM_PRIMARY="https://your-upstream.example.com" PORT=9876 bash
 ```
 
 ### 2. 管理指令（`bsb-mirrorctl`）
@@ -74,6 +74,7 @@ bsb-mirrorctl logs                     # 即時查看日誌
 bsb-mirrorctl start | stop | restart   # 啟停服務
 bsb-mirrorctl sync                     # 手動跑一輪同步（需先設定 UPSTREAM_PRIMARY）
 bsb-mirrorctl import /path/db.zip      # 串流匯入 database.zip 或含 sponsorTimes.csv 的目錄
+bsb-mirrorctl update                   # 線上更新程式並重啟（保留 config.env 與 data）
 bsb-mirrorctl uninstall                # 移除服務（保留 /opt/bsb-mirror/data）
 ```
 
@@ -91,13 +92,22 @@ your-vps-domain.example.com {
 
 ```nginx
 server {
-    listen 443 ssl http2;
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    # Nginx >= 1.25.1 可取消下一行註解啟用 HTTP/2（舊版可改用 listen 443 ssl http2;）
+    # http2 on;
     server_name your-vps-domain.example.com;
 
+    # 填入你的 SSL 憑證路徑（若使用寶塔 / 1Panel / Certbot，只需將下方 location / 加入既有 HTTPS 站點設定即可）
+    ssl_certificate     /path/to/fullchain.pem;
+    ssl_certificate_key /path/to/privkey.pem;
+
     location / {
-        proxy_pass [http://127.0.0.1:9876](http://127.0.0.1:9876);
+        proxy_pass http://127.0.0.1:9876;
         proxy_http_version 1.1;
+        proxy_set_header Connection "";
         proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_read_timeout 15s;
@@ -164,7 +174,7 @@ server {
 
 ## API、寫入與快取行為
 
-* **相容端點**：`/api/skipSegments`（`?videoID=` 與 `/:prefix` 4–32 位前綴、`cid`、`categories`、`actionTypes`）、`/api/videoLabels`、`/api/lockCategories`、`/api/portVideo`、`/api/overview`、`/api/communityStats`、`/api/leaderboard`、`/api/ready`、`/api/capabilities`、`/api/status`、`/mirror`。
+* **相容端點**：`/api/skipSegments`（`?videoID=` 與 `/:prefix` 4–32 位前綴、`cid`、`categories`、`actionTypes`）、`/api/videoLabels`、`/api/lockCategories`、`/api/portVideo`、`/api/overview`、`/api/communityStats`、`/api/leaderboard`、`/api/ready`、`/api/capabilities`、`/api/status`（含 `/api/status/uptime` 純文字數值回應，直接相容 PiliPlus 等客戶端狀態檢測，無需在 Nginx 額外偽造）、`/mirror`。
 * **提交與投票**：上游在線時，寫入請求（`POST /api/skipSegments`、`voteOnSponsorTime`）預設優先轉發給主伺服器；若未設上游或上游斷線（且 `SURVIVAL_WRITES=true`），會改存進本地 SQLite 並立刻在查詢結果合併生效（總票數 `<= -2` 自動隱藏）。本地寫入僅保留在當前節點，不會回推給上游。
 * **EdgeOne 快取規則**：
   * 唯讀端點：`s-maxage=60`（404 為 `30`）、`stale-while-revalidate=120, stale-if-error=86400`，保留 `304 Not Modified`、`ETag` 與 CORS 標頭。

@@ -82,6 +82,10 @@ has_systemd() {
 	[ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1
 }
 
+can_use_systemd() {
+	has_systemd && [ "$(id -u)" -eq 0 ] && [ -w /etc/systemd/system ]
+}
+
 check_system() {
 	local os_name="unknown"
 	if [ -f /etc/os-release ]; then
@@ -101,7 +105,7 @@ check_system() {
 	local disk_free_mb
 	disk_free_mb="$(df -Pm "${INSTALL_DIR}" | awk 'NR==2 {print $4}')"
 	local init_mode="no-systemd/container"
-	if has_systemd; then
+	if can_use_systemd; then
 		init_mode="systemd"
 	fi
 
@@ -211,7 +215,7 @@ prompt_upstream() {
 		return 0
 	fi
 
-	if [ ! -r /dev/tty ]; then
+	if ! (exec </dev/tty >/dev/tty) 2>/dev/null; then
 		log "No interactive TTY and UPSTREAM_PRIMARY not set; configuring standalone local-only mode."
 		return 0
 	fi
@@ -241,9 +245,28 @@ prompt_upstream() {
 	done
 }
 
+read_config_value() {
+	local key="$1"
+	local file="$2"
+	{ grep -E "^${key}=" "${file}" 2>/dev/null || true; } | tail -n 1 | cut -d= -f2- | tr -d '\r' | sed 's/^"//;s/"$//'
+}
+
 write_config_if_missing() {
 	if [ -f "${CONFIG_FILE}" ]; then
 		log "Preserving existing ${CONFIG_FILE}"
+		local cfg_val=""
+		cfg_val="$(read_config_value "HOST" "${CONFIG_FILE}")"
+		[ -n "${cfg_val}" ] && HOST="${cfg_val}"
+		cfg_val="$(read_config_value "PORT" "${CONFIG_FILE}")"
+		[ -n "${cfg_val}" ] && PORT="${cfg_val}"
+		cfg_val="$(read_config_value "DATA_DIR" "${CONFIG_FILE}")"
+		[ -n "${cfg_val}" ] && DATA_DIR="${cfg_val}"
+		if grep -qE '^UPSTREAM_PRIMARY=' "${CONFIG_FILE}" 2>/dev/null; then
+			cfg_val="$(read_config_value "UPSTREAM_PRIMARY" "${CONFIG_FILE}")"
+			UPSTREAM_PRIMARY="${cfg_val%/}"
+		fi
+		cfg_val="$(read_config_value "SYNC_RATE_PER_SEC" "${CONFIG_FILE}")"
+		[ -n "${cfg_val}" ] && SYNC_RATE_PER_SEC="${cfg_val}"
 		return 0
 	fi
 
@@ -277,7 +300,7 @@ EOF
 }
 
 write_supervisor_and_ctl() {
-	cat > "${SUPERVISOR_BIN}" <<'EOF'
+	cat > "${SUPERVISOR_BIN}.tmp" <<'EOF'
 #!/usr/bin/env bash
 set -u
 
@@ -338,9 +361,10 @@ while [ "${STOP_REQUESTED}" -eq 0 ]; do
 	sleep 3
 done
 EOF
-	chmod +x "${SUPERVISOR_BIN}"
+	chmod +x "${SUPERVISOR_BIN}.tmp"
+	mv -f "${SUPERVISOR_BIN}.tmp" "${SUPERVISOR_BIN}"
 
-	cat > "${CTL_BIN}" <<'EOF'
+	cat > "${CTL_BIN}.tmp" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 
@@ -356,7 +380,7 @@ set -a
 set +a
 
 use_systemd() {
-	[ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1
+	[ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1 && [ -f "/etc/systemd/system/${SERVICE_NAME}.service" ]
 }
 
 run_node() {
@@ -384,7 +408,7 @@ cmd_start() {
 		echo "bsb-mirror is already running."
 		return 0
 	fi
-	nohup "${INSTALL_DIR}/supervisor.sh" >/dev/null 2>&1 &
+	nohup "${INSTALL_DIR}/supervisor.sh" </dev/null >/dev/null 2>&1 &
 	sleep 1
 	echo "bsb-mirror started (container watchdog mode)."
 }
@@ -477,6 +501,43 @@ cmd_import() {
 	run_node "${INSTALL_DIR}/app/import-csv.mjs" "${target}"
 }
 
+cmd_update() {
+	local update_url="${REPO_RAW_BASE:-https://raw.githubusercontent.com/HSSkyBoy/bsb-mirror/main}/vps/install.sh"
+	local tmp_script
+	tmp_script="$(mktemp /tmp/bsb-mirror-install.XXXXXX.sh)"
+	trap 'rm -f "${tmp_script:-}"' EXIT
+
+	echo "Downloading latest installer from ${update_url}..."
+	if command -v curl >/dev/null 2>&1; then
+		curl -fsSL "${update_url}" -o "${tmp_script}"
+	elif command -v wget >/dev/null 2>&1; then
+		wget -qO "${tmp_script}" "${update_url}"
+	else
+		run_node -e "
+			import('node:fs').then(async fs => {
+				const res = await fetch(process.argv[1]);
+				if (!res.ok) throw new Error('HTTP ' + res.status);
+				fs.writeFileSync(process.argv[2], Buffer.from(await res.arrayBuffer()));
+			}).catch(e => { console.error(e); process.exit(1); });
+		" "${update_url}" "${tmp_script}"
+	fi
+
+	if [ ! -s "${tmp_script}" ]; then
+		echo "Error: downloaded installer is empty." >&2
+		rm -f "${tmp_script}"
+		return 1
+	fi
+	if ! bash -n "${tmp_script}"; then
+		echo "Error: downloaded installer failed syntax check." >&2
+		rm -f "${tmp_script}"
+		return 1
+	fi
+
+	INSTALL_DIR="${INSTALL_DIR}" NON_INTERACTIVE=1 bash "${tmp_script}"
+	rm -f "${tmp_script}"
+	trap - EXIT
+}
+
 cmd_uninstall() {
 	cmd_stop
 	if use_systemd && [ -f "/etc/systemd/system/${SERVICE_NAME}.service" ]; then
@@ -497,14 +558,16 @@ case "${1:-status}" in
 	logs) cmd_logs ;;
 	sync) cmd_sync "$@" ;;
 	import) shift; cmd_import "$@" ;;
+	update) cmd_update ;;
 	uninstall) cmd_uninstall ;;
 	*)
-		echo "Usage: bsb-mirrorctl {start|stop|restart|status|logs|sync|import <path>|uninstall}"
+		echo "Usage: bsb-mirrorctl {start|stop|restart|status|logs|sync|import <path>|update|uninstall}"
 		exit 1
 		;;
 esac
 EOF
-	chmod +x "${CTL_BIN}"
+	chmod +x "${CTL_BIN}.tmp"
+	mv -f "${CTL_BIN}.tmp" "${CTL_BIN}"
 
 	if [ -w /usr/local/bin ]; then
 		ln -sf "${CTL_BIN}" /usr/local/bin/bsb-mirrorctl
@@ -512,7 +575,7 @@ EOF
 }
 
 configure_systemd_if_available() {
-	if ! has_systemd; then
+	if ! can_use_systemd; then
 		return 0
 	fi
 
@@ -535,7 +598,7 @@ EnvironmentFile=${CONFIG_FILE}
 ExecStart=${exec_cmd}
 Restart=always
 RestartSec=5
-MemoryMax=256M
+MemoryMax=384M
 StandardOutput=journal
 StandardError=journal
 
@@ -566,6 +629,13 @@ start_and_verify() {
 	fi
 
 	log "Health check passed: http://127.0.0.1:${PORT}/api/ready"
+	local uptime_val=""
+	uptime_val="$(http_get_text "http://127.0.0.1:${PORT}/api/status/uptime" 2>/dev/null || true)"
+	if printf '%s' "${uptime_val}" | grep -Eq '^[0-9]+(\.[0-9]+)?$'; then
+		log "Health check passed: http://127.0.0.1:${PORT}/api/status/uptime (${uptime_val}s)"
+	else
+		warn "Unexpected /api/status/uptime response: '${uptime_val}'"
+	fi
 	http_get_text "http://127.0.0.1:${PORT}/mirror" || true
 	printf '\n'
 }
@@ -587,13 +657,15 @@ Install Dir:  ${INSTALL_DIR}
 Listen Addr:  http://${HOST}:${PORT}
 SQLite Data:  ${DATA_DIR}/bsb-mirror.sqlite
 Config File:  ${CONFIG_FILE}
-Control CLI:  bsb-mirrorctl {start|stop|restart|status|logs|sync|import <path>}
+Control CLI:  bsb-mirrorctl {start|stop|restart|status|logs|sync|import <path>|update|uninstall}
 
 Next Steps:
-1. Expose port ${PORT} via HTTPS (recommended Caddy snippet):
-     your-vps-domain.example.com {
-         reverse_proxy 127.0.0.1:${PORT}
-     }
+1. Expose port ${PORT} via HTTPS:
+   - Caddy (auto TLS):
+       your-vps-domain.example.com {
+           reverse_proxy 127.0.0.1:${PORT}
+       }
+   - Nginx: standard proxy_pass http://127.0.0.1:${PORT}; (no custom /api/status/uptime override needed).
 2. (Optional) If using the EdgeOne Makers edge proxy (e.g. bsb.nkbe.top or your own domain):
    Set Environment Variables in EdgeOne:
      BSB_VPS_ORIGIN = https://your-vps-domain.example.com

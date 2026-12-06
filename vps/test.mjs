@@ -269,6 +269,27 @@ test("VPS server & syncer: empty UPSTREAM_PRIMARY runs 100% standalone with zero
 		const rReady = await fetch(`${baseUrl}/api/ready`);
 		assert.equal(rReady.status, 200);
 
+		const rUptime = await fetch(`${baseUrl}/api/status/uptime`);
+		assert.equal(rUptime.status, 200);
+		assert.match(rUptime.headers.get("content-type") || "", /^text\/plain/i);
+		assert.equal(rUptime.headers.get("access-control-allow-origin"), "*");
+		const uptimeText = await rUptime.text();
+		assert.match(uptimeText, /^\d+\.\d+$/);
+		assert.ok(Number(uptimeText) >= 0);
+
+		const rDbField = await fetch(`${baseUrl}/api/status/db`);
+		assert.equal(rDbField.status, 200);
+		assert.match(rDbField.headers.get("content-type") || "", /^text\/plain/i);
+		assert.equal(await rDbField.text(), "47");
+
+		const rStatus = await fetch(`${baseUrl}/api/status`);
+		assert.equal(rStatus.status, 200);
+		assert.match(rStatus.headers.get("content-type") || "", /^application\/json/i);
+		const statusJson = await rStatus.json();
+		assert.equal(typeof statusJson.uptime, "number");
+		assert.equal(statusJson.db, 47);
+		assert.ok(Array.isArray(statusJson.loadavg));
+
 		const cap = await (await fetch(`${baseUrl}/api/capabilities`)).json();
 		assert.equal(cap.upstreamConfigured, false);
 		assert.equal(cap.dataSource, "local");
