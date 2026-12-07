@@ -22,7 +22,7 @@
 1. **獨立 VPS 鏡像（`vps/`）**
    只用到 Node.js 22+ 內建的 `node:sqlite` 與 `node:http`，不依賴 Docker、PostgreSQL、Redis，也不需要 `npm install`。
    * **純本地模式**：留空 `UPSTREAM_PRIMARY`，透過 `bsb-mirrorctl import` 匯入公開的 CSV / `.zip` 資料庫，或當成全新節點獨立讀寫。
-   * **上游同步模式**：填入自訂的 `UPSTREAM_PRIMARY` 後，背景會以限速方式輪詢 65,536 個前綴並透過強 ETag `304` 增量更新；主站連不上時自動改由本地 SQLite 接手查詢。
+   * **上游同步模式**：填入自訂的 `UPSTREAM_PRIMARY` 後預設採 **按需回源 + 本地 SQLite 持久快取 + 背景 SWR（強 ETag `304`）**（`SYNC_MODE=on-demand`），**不會**週期性掃描 65,536 個前綴造成上游負擔；主站連不上時自動改由本地 SQLite 接手查詢。如需全庫預熱或定期同步，建議使用 `bsb-mirrorctl import` 匯入 `database.zip`，或設定 `SYNC_DUMP_URL`（每次僅發 1 個條件 `304` 請求下載同步）。
 2. **EdgeOne 邊緣代理（`functions/`）**
    部署在 Tencent EdgeOne Makers，負責短時邊緣快取（`s-maxage=60`、`stale-if-error=86400`）與多上游故障切換。未填任何上游環境變數時，`/api/*` 會直接回傳 `503 upstream_not_configured`。
 
@@ -34,7 +34,7 @@ Client / BiliFlashDrop
   ├─ 邊緣快取 + 多上游故障切換
   ├──▶ [可選] BSB_PRIMARY_ORIGIN
   ├──▶ [可選] BSB_VPS_ORIGIN (vps/server.mjs + SQLite)
-  │             ├─ 65,536 前綴 gzip 快照
+  │             ├─ 按需 SWR / 單檔 Dump 同步（gzip 快照）
   │             ├─ CSV / ZIP 離線灌庫與本地寫入／投票
   │             └─ 上游未設定或斷線時自動切回本地模式
   └──▶ [可選] BSB_FALLBACK_ORIGIN
@@ -72,7 +72,7 @@ curl -fsSL https://raw.githubusercontent.com/HSSkyBoy/bsb-mirror/main/vps/instal
 bsb-mirrorctl status                   # 運行狀態、RSS 記憶體、DB 大小與 /mirror 統計
 bsb-mirrorctl logs                     # 即時查看日誌
 bsb-mirrorctl start | stop | restart   # 啟停服務
-bsb-mirrorctl sync                     # 手動跑一輪同步（需先設定 UPSTREAM_PRIMARY）
+bsb-mirrorctl sync                     # 手動執行單檔 dump 同步，或明確指定 --start/--end / --full-crawl
 bsb-mirrorctl import /path/db.zip      # 串流匯入 database.zip 或含 sponsorTimes.csv 的目錄
 bsb-mirrorctl update                   # 線上更新程式並重啟（保留 config.env 與 data）
 bsb-mirrorctl uninstall                # 移除服務（保留 /opt/bsb-mirror/data）
@@ -130,11 +130,13 @@ server {
 | `CACHE_TTL_SEC` | `300` | 前綴快照背景刷新間隔（秒） |
 | `KV_TTL_SEC` | `300` | `/api/overview` 等統計快取刷新間隔（秒） |
 | `SURVIVAL_WRITES` | `true` | 無上游或上游離線時是否允許本地提交與投票 |
-| `SYNC_ENABLED` | 依 `UPSTREAM_PRIMARY` 決定 | 有填上游預設 `true`，留空為 `false` |
-| `SYNC_RATE_PER_SEC` | `6` | 背景同步每秒請求數上限 |
-| `SYNC_CONCURRENCY` | `2` | 背景同步併發數 |
-| `SYNC_INTERVAL_HOURS` | `12` | 每輪全庫增量同步間隔（小時） |
-| `SYNC_SUPPLEMENTARY` | `true` | 是否同步 `videoLabels`、`lockCategories`、`portVideo` |
+| `SYNC_MODE` | `on-demand`（有 `SYNC_DUMP_URL` 時為 `dump`） | `on-demand`（僅按需回源 + SWR，不主動掃庫）、`dump`（定期單檔條件請求 `SYNC_DUMP_URL`）、`once`（僅首次單輪匯入，不週期重複）或 `off` |
+| `SYNC_DUMP_URL` | `""` | 單檔 `database.zip` 下載位址；搭配 `SYNC_MODE=dump` 透過 `If-None-Match` / `If-Modified-Since` 條件更新 |
+| `SYNC_ENABLED` | `false`（`dump` / `once` 時為 `true`） | 背景同步開關；升級保留舊 `SYNC_ENABLED=true` 但未設 `SYNC_MODE` 時仍維持 `on-demand` 不掃庫 |
+| `SYNC_RATE_PER_SEC` | `2` | `once` / 手動前綴同步每秒請求數上限 |
+| `SYNC_CONCURRENCY` | `1` | `once` / 手動前綴同步併發數 |
+| `SYNC_INTERVAL_HOURS` | `24` | `dump` 模式每輪條件檢查間隔（小時） |
+| `SYNC_SUPPLEMENTARY` | `false` | `once` / 手動同步是否包含 `videoLabels`、`lockCategories`、`portVideo` |
 | `MIN_FREE_DISK_MB` | `512` | 可用磁碟低於此值（MiB）時暫停同步 |
 | `NODE_VERSION` | `22.14.0` | 系統無 Node 22+ 時下載的可攜版本 |
 | `NODE_MIRROR` | `https://nodejs.org/dist` | Node.js `.tar.gz` 下載源 |

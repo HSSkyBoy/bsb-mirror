@@ -3,7 +3,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { openMirrorDb, sha256Hex, videoPrefix4 } from "./db.mjs";
+import { normalizeStrongEtag, openMirrorDb, sha256Hex, videoPrefix4 } from "./db.mjs";
 import { createSyncer } from "./sync.mjs";
 
 const MAX_BODY_BYTES = 512 * 1024;
@@ -113,11 +113,44 @@ export function createMirrorServer(options = {}) {
 		Number(options.kvTtlSec ?? process.env.KV_TTL_SEC ?? 300) * 1000;
 	const survivalWrites =
 		options.survivalWrites ?? process.env.SURVIVAL_WRITES !== "false";
-	const syncEnabled =
-		options.syncEnabled ?? process.env.SYNC_ENABLED !== "false";
+	const syncDumpUrl = String(
+		options.syncDumpUrl ?? process.env.SYNC_DUMP_URL ?? "",
+	).trim();
+	const rawSyncMode = String(
+		options.syncMode ?? process.env.SYNC_MODE ?? "",
+	)
+		.trim()
+		.toLowerCase();
+	const validSyncModes = new Set(["on-demand", "off", "dump", "once"]);
 	const probeIntervalMs = Number(options.probeIntervalMs ?? 60_000);
 	const fetchImpl = options.fetchImpl || globalThis.fetch;
 	const logger = options.logger || console;
+
+	let syncMode;
+	if (!rawSyncMode) {
+		syncMode = syncDumpUrl ? "dump" : "on-demand";
+	} else if (validSyncModes.has(rawSyncMode)) {
+		syncMode = rawSyncMode;
+	} else {
+		logger.warn?.(
+			`[sync] Invalid SYNC_MODE='${rawSyncMode}'; falling back to 'on-demand'.`,
+		);
+		syncMode = "on-demand";
+	}
+
+	const rawSyncEnabled = options.syncEnabled ?? process.env.SYNC_ENABLED;
+	const syncEnabledExplicitFalse =
+		rawSyncEnabled === false ||
+		String(rawSyncEnabled ?? "").trim().toLowerCase() === "false";
+	const syncEnabled =
+		!syncEnabledExplicitFalse &&
+		(syncMode === "dump" || syncMode === "once");
+	const legacySyncEnabledIgnored =
+		hasUpstream &&
+		!rawSyncMode &&
+		!syncDumpUrl &&
+		(options.syncEnabled === true ||
+			String(process.env.SYNC_ENABLED ?? "").trim().toLowerCase() === "true");
 
 	const db = openMirrorDb(dbPath);
 	const startTime = Date.now();
@@ -226,17 +259,19 @@ export function createMirrorServer(options = {}) {
 	const syncer = createSyncer({
 		db,
 		upstreamOrigin: upstreamPrimary,
+		mode: syncMode,
+		dumpUrl: syncDumpUrl,
 		ratePerSec: Number(
-			options.syncRatePerSec ?? process.env.SYNC_RATE_PER_SEC ?? 6,
+			options.syncRatePerSec ?? process.env.SYNC_RATE_PER_SEC ?? 2,
 		),
 		concurrency: Number(
-			options.syncConcurrency ?? process.env.SYNC_CONCURRENCY ?? 2,
+			options.syncConcurrency ?? process.env.SYNC_CONCURRENCY ?? 1,
 		),
 		intervalHours: Number(
-			options.syncIntervalHours ?? process.env.SYNC_INTERVAL_HOURS ?? 12,
+			options.syncIntervalHours ?? process.env.SYNC_INTERVAL_HOURS ?? 24,
 		),
 		syncSupplementary:
-			options.syncSupplementary ?? process.env.SYNC_SUPPLEMENTARY !== "false",
+			options.syncSupplementary ?? process.env.SYNC_SUPPLEMENTARY === "true",
 		minFreeDiskMb: Number(
 			options.minFreeDiskMb ?? process.env.MIN_FREE_DISK_MB ?? 512,
 		),
@@ -255,7 +290,8 @@ export function createMirrorServer(options = {}) {
 		const promise = (async () => {
 			const existing = db.getPrefixSnapshot(endpoint, prefix4);
 			const headers = { Accept: "application/json" };
-			if (existing?.etag) headers["If-None-Match"] = existing.etag;
+			const strongEtag = normalizeStrongEtag(existing?.etag);
+			if (strongEtag) headers["If-None-Match"] = strongEtag;
 
 			const res = await fetchFromUpstream(`/api/${endpoint}/${prefix4}`, {
 				method: "GET",
@@ -959,6 +995,7 @@ export function createMirrorServer(options = {}) {
 			survivalWrites,
 			circuitBreaker: { ...breaker },
 			sync: {
+				mode: syncMode,
 				skipSegmentsSynced: skipCount,
 				skipSegmentsTotal: 65536,
 				skipSegmentsCoveragePct: Number(((skipCount / 65536) * 100).toFixed(2)),
@@ -969,6 +1006,9 @@ export function createMirrorServer(options = {}) {
 				sync304Count: Number(stats.meta.sync_304_count || 0),
 				lastFullSyncAt: stats.meta.last_full_sync_at
 					? Number(stats.meta.last_full_sync_at)
+					: null,
+				lastDumpSyncAt: stats.meta.last_dump_sync_at
+					? Number(stats.meta.last_dump_sync_at)
 					: null,
 				worker: syncer.getStatus(),
 			},
@@ -1252,11 +1292,23 @@ export function createMirrorServer(options = {}) {
 				resolve();
 			});
 		});
-		if (syncEnabled && hasUpstream) {
+		if (
+			syncEnabled &&
+			((syncMode === "dump" && syncDumpUrl) ||
+				(syncMode === "once" && hasUpstream))
+		) {
 			syncer.start();
-		} else if (!hasUpstream) {
+		} else if (!hasUpstream && syncMode !== "dump") {
 			logger.info?.(
 				"[bsb-mirror] No UPSTREAM_PRIMARY configured; running in standalone local-only mode.",
+			);
+		} else if (legacySyncEnabledIgnored) {
+			logger.info?.(
+				"[bsb-mirror] Periodic 65,536-prefix full crawl is disabled by default (ignoring legacy SYNC_ENABLED=true without SYNC_MODE); serving via on-demand read-through + SWR.",
+			);
+		} else if (hasUpstream) {
+			logger.info?.(
+				`[bsb-mirror] Sync mode is '${syncMode}'; serving via on-demand read-through + SWR caching (no periodic full crawl).`,
 			);
 		}
 		return server.address();

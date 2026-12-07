@@ -6,10 +6,12 @@ PORT="${PORT:-9876}"
 HOST="${HOST:-0.0.0.0}"
 UPSTREAM_PRIMARY="${UPSTREAM_PRIMARY:-}"
 NON_INTERACTIVE="${NON_INTERACTIVE:-0}"
-SYNC_RATE_PER_SEC="${SYNC_RATE_PER_SEC:-6}"
-SYNC_CONCURRENCY="${SYNC_CONCURRENCY:-2}"
-SYNC_INTERVAL_HOURS="${SYNC_INTERVAL_HOURS:-12}"
-SYNC_SUPPLEMENTARY="${SYNC_SUPPLEMENTARY:-true}"
+SYNC_MODE="${SYNC_MODE:-}"
+SYNC_DUMP_URL="${SYNC_DUMP_URL:-}"
+SYNC_RATE_PER_SEC="${SYNC_RATE_PER_SEC:-2}"
+SYNC_CONCURRENCY="${SYNC_CONCURRENCY:-1}"
+SYNC_INTERVAL_HOURS="${SYNC_INTERVAL_HOURS:-24}"
+SYNC_SUPPLEMENTARY="${SYNC_SUPPLEMENTARY:-false}"
 SURVIVAL_WRITES="${SURVIVAL_WRITES:-true}"
 NODE_VERSION="${NODE_VERSION:-22.14.0}"
 NODE_MIRROR="${NODE_MIRROR:-https://nodejs.org/dist}"
@@ -265,13 +267,27 @@ write_config_if_missing() {
 			cfg_val="$(read_config_value "UPSTREAM_PRIMARY" "${CONFIG_FILE}")"
 			UPSTREAM_PRIMARY="${cfg_val%/}"
 		fi
+		cfg_val="$(read_config_value "SYNC_MODE" "${CONFIG_FILE}")"
+		[ -n "${cfg_val}" ] && SYNC_MODE="${cfg_val}"
+		cfg_val="$(read_config_value "SYNC_DUMP_URL" "${CONFIG_FILE}")"
+		[ -n "${cfg_val}" ] && SYNC_DUMP_URL="${cfg_val}"
 		cfg_val="$(read_config_value "SYNC_RATE_PER_SEC" "${CONFIG_FILE}")"
 		[ -n "${cfg_val}" ] && SYNC_RATE_PER_SEC="${cfg_val}"
 		return 0
 	fi
 
+	local effective_sync_mode="${SYNC_MODE}"
+	if [ -z "${effective_sync_mode}" ]; then
+		if [ -n "${SYNC_DUMP_URL}" ]; then
+			effective_sync_mode="dump"
+		else
+			effective_sync_mode="on-demand"
+		fi
+	fi
+	SYNC_MODE="${effective_sync_mode}"
+
 	local sync_enabled="false"
-	if [ -n "${UPSTREAM_PRIMARY}" ]; then
+	if [ "${effective_sync_mode}" = "dump" ] || [ "${effective_sync_mode}" = "once" ]; then
 		sync_enabled="true"
 	fi
 
@@ -289,6 +305,8 @@ SERVE_STRATEGY=local-first
 CACHE_TTL_SEC=300
 KV_TTL_SEC=300
 SURVIVAL_WRITES=${SURVIVAL_WRITES}
+SYNC_MODE=${effective_sync_mode}
+SYNC_DUMP_URL=${SYNC_DUMP_URL}
 SYNC_ENABLED=${sync_enabled}
 SYNC_RATE_PER_SEC=${SYNC_RATE_PER_SEC}
 SYNC_CONCURRENCY=${SYNC_CONCURRENCY}
@@ -642,10 +660,15 @@ start_and_verify() {
 
 print_summary() {
 	local sync_note
-	if [ -n "${UPSTREAM_PRIMARY}" ]; then
-		sync_note="Background sync is streaming from user-configured upstream (${UPSTREAM_PRIMARY}) at ${SYNC_RATE_PER_SEC} req/s."
+	local mode_display="${SYNC_MODE:-on-demand}"
+	if [ -n "${SYNC_DUMP_URL}" ] && [ "${mode_display}" = "dump" ]; then
+		sync_note="Periodic single-file dump sync enabled from ${SYNC_DUMP_URL} (conditional 304 every ${SYNC_INTERVAL_HOURS}h)."
+	elif [ -n "${UPSTREAM_PRIMARY}" ] && [ "${mode_display}" = "once" ]; then
+		sync_note="One-time prefix seed enabled against ${UPSTREAM_PRIMARY} (runs once at ${SYNC_RATE_PER_SEC} req/s, no periodic full scan)."
+	elif [ -n "${UPSTREAM_PRIMARY}" ]; then
+		sync_note="Serving upstream (${UPSTREAM_PRIMARY}) via on-demand read-through + SQLite SWR cache (SYNC_MODE=${mode_display}, zero periodic 65,536-prefix scanning)."
 	else
-		sync_note="Running in standalone local-only mode (no remote upstream configured). To add an upstream later, edit UPSTREAM_PRIMARY and SYNC_ENABLED=true in ${CONFIG_FILE} and run 'bsb-mirrorctl restart'."
+		sync_note="Running in standalone local-only mode (no remote upstream configured). To add an upstream later, edit UPSTREAM_PRIMARY in ${CONFIG_FILE} and run 'bsb-mirrorctl restart'."
 	fi
 
 	cat <<EOF

@@ -683,3 +683,286 @@ test("Offline CSV importer: seeds SQLite from sponsorTimes.csv and lockCategorie
 		removeDir(tmpDir);
 	}
 });
+
+function buildStoredZipBuffer(entries) {
+	const zlib = globalThis.__bsbTestZlib || null;
+	if (!zlib) {
+		throw new Error("zlib not preloaded");
+	}
+	const localChunks = [];
+	const centralChunks = [];
+	let offset = 0;
+
+	for (const entry of entries) {
+		const nameBuf = Buffer.from(entry.name, "utf8");
+		const dataBuf = Buffer.isBuffer(entry.content)
+			? entry.content
+			: Buffer.from(String(entry.content), "utf8");
+		const crc = zlib.crc32(dataBuf) >>> 0;
+
+		const localHeader = Buffer.alloc(30);
+		localHeader.writeUInt32LE(0x04034b50, 0);
+		localHeader.writeUInt16LE(20, 4);
+		localHeader.writeUInt16LE(0, 6);
+		localHeader.writeUInt16LE(0, 8);
+		localHeader.writeUInt16LE(0, 10);
+		localHeader.writeUInt16LE(0, 12);
+		localHeader.writeUInt32LE(crc, 14);
+		localHeader.writeUInt32LE(dataBuf.length, 18);
+		localHeader.writeUInt32LE(dataBuf.length, 22);
+		localHeader.writeUInt16LE(nameBuf.length, 26);
+		localHeader.writeUInt16LE(0, 28);
+
+		localChunks.push(localHeader, nameBuf, dataBuf);
+
+		const centralHeader = Buffer.alloc(46);
+		centralHeader.writeUInt32LE(0x02014b50, 0);
+		centralHeader.writeUInt16LE(20, 4);
+		centralHeader.writeUInt16LE(20, 6);
+		centralHeader.writeUInt16LE(0, 8);
+		centralHeader.writeUInt16LE(0, 10);
+		centralHeader.writeUInt16LE(0, 12);
+		centralHeader.writeUInt16LE(0, 14);
+		centralHeader.writeUInt32LE(crc, 16);
+		centralHeader.writeUInt32LE(dataBuf.length, 20);
+		centralHeader.writeUInt32LE(dataBuf.length, 24);
+		centralHeader.writeUInt16LE(nameBuf.length, 28);
+		centralHeader.writeUInt16LE(0, 30);
+		centralHeader.writeUInt16LE(0, 32);
+		centralHeader.writeUInt16LE(0, 34);
+		centralHeader.writeUInt16LE(0, 36);
+		centralHeader.writeUInt32LE(0, 38);
+		centralHeader.writeUInt32LE(offset, 42);
+
+		centralChunks.push(centralHeader, nameBuf);
+		offset += localHeader.length + nameBuf.length + dataBuf.length;
+	}
+
+	const centralDir = Buffer.concat(centralChunks);
+	const eocd = Buffer.alloc(22);
+	eocd.writeUInt32LE(0x06054b50, 0);
+	eocd.writeUInt16LE(0, 4);
+	eocd.writeUInt16LE(0, 6);
+	eocd.writeUInt16LE(entries.length, 8);
+	eocd.writeUInt16LE(entries.length, 10);
+	eocd.writeUInt32LE(centralDir.length, 12);
+	eocd.writeUInt32LE(offset, 16);
+	eocd.writeUInt16LE(0, 20);
+
+	return Buffer.concat([...localChunks, centralDir, eocd]);
+}
+
+test("VPS server: default on-demand mode (even with legacy SYNC_ENABLED=true) performs zero 65,536-prefix scans and uses ETag 304 SWR", async () => {
+	const tmpDir = makeTempDir("bsb-ondemand-");
+	const bv = "BV1OnDemandOnly";
+	const prefix4 = sha256Hex(bv).slice(0, 4);
+	const upstreamCalls = [];
+
+	const upstream = await startHttpMock((req, res) => {
+		const url = new URL(req.url, "http://127.0.0.1");
+		upstreamCalls.push({
+			path: url.pathname,
+			ifNoneMatch: req.headers["if-none-match"] || null,
+		});
+		if (url.pathname === `/api/skipSegments/${prefix4}`) {
+			if (req.headers["if-none-match"] === '"etag-ondemand-1"') {
+				res.statusCode = 304;
+				res.setHeader("etag", '"etag-ondemand-1"');
+				res.end();
+				return;
+			}
+			res.setHeader("content-type", "application/json; charset=utf-8");
+			res.setHeader("etag", 'W/"etag-ondemand-1"');
+			res.end(
+				JSON.stringify([
+					{
+						videoID: bv,
+						segments: [
+							{
+								cid: "3001",
+								category: "sponsor",
+								actionType: "skip",
+								segment: [10, 20],
+								UUID: "9".repeat(65),
+								videoDuration: 100,
+								locked: 0,
+								votes: 1,
+								description: "on-demand",
+							},
+						],
+					},
+				]),
+			);
+			return;
+		}
+		res.statusCode = 404;
+		res.end("Not Found");
+	});
+
+	const prevSyncEnabled = process.env.SYNC_ENABLED;
+	const prevSyncMode = process.env.SYNC_MODE;
+	process.env.SYNC_ENABLED = "true";
+	delete process.env.SYNC_MODE;
+
+	const mirror = createMirrorServer({
+		host: "127.0.0.1",
+		port: 0,
+		dataDir: tmpDir,
+		upstreamPrimary: upstream.url,
+		cacheTtlSec: 0.05,
+		logger: { info() {}, warn() {}, error() {} },
+	});
+
+	try {
+		const addr = await mirror.start();
+		const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+		// Wait to ensure no background 65,536-prefix scan begins
+		await new Promise((resolve) => setTimeout(resolve, 120));
+		assert.equal(upstreamCalls.length, 0);
+
+		const statusJson = await (await fetch(`${baseUrl}/api/status`)).json();
+		assert.equal(statusJson.sync.mode, "on-demand");
+
+		// First query fetches only this prefix
+		const r1 = await fetch(`${baseUrl}/api/skipSegments/${prefix4}`);
+		assert.equal(r1.status, 200);
+		assert.equal(r1.headers.get("X-BSB-Data-Source"), "upstream-live");
+		assert.equal(upstreamCalls.length, 1);
+
+		// Immediate second query hits local SQLite with 0 upstream requests
+		const r2 = await fetch(`${baseUrl}/api/skipSegments/${prefix4}`);
+		assert.equal(r2.status, 200);
+		assert.equal(r2.headers.get("X-BSB-Data-Source"), "local-sqlite");
+		assert.equal(upstreamCalls.length, 1);
+
+		// Wait for cache TTL (50ms) and trigger SWR conditional 304 refresh
+		await new Promise((resolve) => setTimeout(resolve, 70));
+		const r3 = await fetch(`${baseUrl}/api/skipSegments/${prefix4}`);
+		assert.equal(r3.status, 200);
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		assert.equal(upstreamCalls.length, 2);
+		assert.equal(upstreamCalls[1].ifNoneMatch, '"etag-ondemand-1"');
+	} finally {
+		if (prevSyncEnabled === undefined) delete process.env.SYNC_ENABLED;
+		else process.env.SYNC_ENABLED = prevSyncEnabled;
+		if (prevSyncMode === undefined) delete process.env.SYNC_MODE;
+		else process.env.SYNC_MODE = prevSyncMode;
+		await mirror.close();
+		await upstream.close();
+		removeDir(tmpDir);
+	}
+});
+
+test("Syncer: mode=once runs at most once when last_full_sync_at is unset and skips on restart", async () => {
+	const tmpDir = makeTempDir("bsb-once-");
+	const db = openMirrorDb(path.join(tmpDir, "once.sqlite"));
+	let calls = 0;
+
+	try {
+		db.setMeta("last_full_sync_at", String(Date.now()));
+		const syncer = createSyncer({
+			db,
+			upstreamOrigin: "http://127.0.0.1:1",
+			mode: "once",
+			fetchImpl: async () => {
+				calls += 1;
+				throw new Error("Should not fetch when already synced once");
+			},
+			logger: { info() {}, warn() {}, error() {} },
+		});
+		await syncer.start();
+		await syncer.stop();
+		assert.equal(calls, 0);
+	} finally {
+		db.close();
+		removeDir(tmpDir);
+	}
+});
+
+test("Syncer & Server: SYNC_MODE=dump imports zip in 1 request and uses ETag 304 on subsequent sync", async () => {
+	globalThis.__bsbTestZlib = await import("node:zlib");
+	const tmpDir = makeTempDir("bsb-dump-");
+	const bvDump = "BV1DumpZipSync";
+	const prefixDump = sha256Hex(bvDump).slice(0, 4);
+	const zipBuf = buildStoredZipBuffer([
+		{
+			name: "sponsorTimes.csv",
+			content: [
+				"videoID,cid,startTime,endTime,votes,locked,UUID,userID,timeSubmitted,views,category,actionType,service,videoDuration,hidden,shadowHidden,hashedVideoID,description",
+				`${bvDump},888,15.0,30.0,3,0,${"7".repeat(65)},u1,1700000000000,5,sponsor,skip,YouTube,200,0,0,${sha256Hex(bvDump)},dump-sync`,
+			].join("\n"),
+		},
+	]);
+
+	const dumpRequests = [];
+	const dumpServer = await startHttpMock((req, res) => {
+		const url = new URL(req.url, "http://127.0.0.1");
+		dumpRequests.push({
+			path: url.pathname,
+			ifNoneMatch: req.headers["if-none-match"] || null,
+		});
+		if (url.pathname === "/database.zip") {
+			if (req.headers["if-none-match"] === '"dump-v1"') {
+				res.statusCode = 304;
+				res.setHeader("etag", '"dump-v1"');
+				res.end();
+				return;
+			}
+			res.setHeader("content-type", "application/zip");
+			res.setHeader("etag", 'W/"dump-v1"');
+			res.end(zipBuf);
+			return;
+		}
+		res.statusCode = 404;
+		res.end("Not Found");
+	});
+
+	const mirror = createMirrorServer({
+		host: "127.0.0.1",
+		port: 0,
+		dataDir: tmpDir,
+		upstreamPrimary: "",
+		syncMode: "dump",
+		syncDumpUrl: `${dumpServer.url}/database.zip`,
+		syncEnabled: false,
+		logger: { info() {}, warn() {}, error() {} },
+	});
+
+	try {
+		const addr = await mirror.start();
+		const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+		const first = await mirror.syncer.syncDump();
+		assert.equal(first.status, 200);
+		assert.equal(first.notModified, false);
+		assert.equal(first.summary.segmentsImported, 1);
+
+		const rSeg = await fetch(`${baseUrl}/api/skipSegments/${prefixDump}`);
+		assert.equal(rSeg.status, 200);
+		const segJson = await rSeg.json();
+		assert.equal(segJson.length, 1);
+		assert.equal(segJson[0].videoID, bvDump);
+
+		const second = await mirror.syncer.syncDump();
+		assert.equal(second.status, 304);
+		assert.equal(second.notModified, true);
+		assert.equal(dumpRequests.length, 2);
+		assert.equal(dumpRequests[1].ifNoneMatch, '"dump-v1"');
+	} finally {
+		await mirror.close();
+		await dumpServer.close();
+		removeDir(tmpDir);
+	}
+});
+
+test("Syncer CLI: refuses implicit 65,536-prefix crawl without --full-crawl or explicit range", async () => {
+	const { spawnSync } = await import("node:child_process");
+	const res = spawnSync(
+		process.execPath,
+		["vps/sync.mjs", "--once", "--upstream", "http://127.0.0.1:1"],
+		{ encoding: "utf8" },
+	);
+	assert.notEqual(res.status, 0);
+	assert.match(res.stderr, /Refusing to scan all 65,536 prefixes/);
+});
