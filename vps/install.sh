@@ -103,7 +103,7 @@ check_system() {
 
 	mkdir -p "${INSTALL_DIR}"
 	local disk_free_mb
-	disk_free_mb="$(df -Pm "${INSTALL_DIR}" | awk 'NR==2 {print $4}')"
+	disk_free_mb="$(df -Pk "${INSTALL_DIR}" | awk 'NR==2 {print int($4/1024)}')"
 	local init_mode="no-systemd/container"
 	if can_use_systemd; then
 		init_mode="systemd"
