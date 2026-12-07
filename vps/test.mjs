@@ -432,6 +432,9 @@ test("VPS server: online read-through caching, filtering, survival outage mode, 
 		upstreamPrimary: upstream.url,
 		syncEnabled: false,
 		probeIntervalMs: 60_000,
+		// Do not depend on STATUS_EXPOSE_DETAILS in the developer's environment
+		statusExposeDetails: false,
+		logger: { info() {}, warn() {}, error() {} },
 	});
 
 	try {
@@ -552,6 +555,19 @@ test("VPS server: online read-through caching, filtering, survival outage mode, 
 			200,
 		);
 
+		// Public status hides upstream address/hostname by default but keeps every field
+		const statusJson = await (await fetch(`${baseUrl}/api/status`)).json();
+		assert.equal(statusJson.hostname, "");
+		assert.equal(statusJson.upstreamPrimary, null);
+		assert.ok(Array.isArray(statusJson.loadavg));
+		for (const k of ["consecutiveFailures", "openUntil", "backoffLevel", "lastOkAt", "lastError"]) {
+			assert.ok(Object.hasOwn(statusJson.circuitBreaker, k), k);
+		}
+		assert.ok(!JSON.stringify(statusJson).includes(upstream.url));
+		const rUptime = await fetch(`${baseUrl}/api/status/uptime`);
+		assert.match(rUptime.headers.get("content-type") || "", /^text\/plain/i);
+		assert.match(await rUptime.text(), /^\d+\.\d+$/);
+
 		// Capabilities reports survival mode after upstream errors
 		const cap = await (await fetch(`${baseUrl}/api/capabilities`)).json();
 		assert.equal(cap.role, "mirror");
@@ -614,6 +630,209 @@ test("Syncer: strips weak W/ prefix on ETag so upstream returns 304 Not Modified
 	}
 });
 
+test("VPS server: status hides lastError by default; STATUS_EXPOSE_DETAILS (case-insensitive) restores it", async () => {
+	const upstreamUrl = "https://upstream.example.test";
+	const failingFetch = async () => {
+		// Message carries the upstream URL plus an IP that neither the URL nor the host would match
+		throw new Error(
+			`request to ${upstreamUrl}/api/overview failed: connect ECONNREFUSED 203.0.113.5:443`,
+		);
+	};
+
+	const prevEnv = process.env.STATUS_EXPOSE_DETAILS;
+	try {
+		const cases = [
+			{ envValue: undefined, expose: false },
+			{ envValue: "false", expose: false },
+			{ envValue: "TRUE", expose: true },
+			{ envValue: "1", expose: true },
+			{ envValue: "yes", expose: true },
+			// Options override the env var; non-boolean options are parsed like the env var
+			{ envValue: "1", option: false, expose: false },
+			{ envValue: "1", option: "false", expose: false },
+			{ envValue: "1", option: "0", expose: false },
+			{ envValue: undefined, option: "On", expose: true },
+			{ envValue: undefined, option: true, expose: true },
+		];
+		for (const { envValue, option, expose } of cases) {
+			const label = `env=${envValue} option=${option}`;
+			if (envValue === undefined) delete process.env.STATUS_EXPOSE_DETAILS;
+			else process.env.STATUS_EXPOSE_DETAILS = envValue;
+			const warnings = [];
+			const tmpDir = makeTempDir();
+			const mirror = createMirrorServer({
+				host: "127.0.0.1",
+				port: 0,
+				dataDir: tmpDir,
+				upstreamPrimary: upstreamUrl,
+				syncEnabled: false,
+				fetchImpl: failingFetch,
+				logger: { info() {}, warn: (m) => warnings.push(m), error() {} },
+				...(option === undefined ? {} : { statusExposeDetails: option }),
+			});
+			try {
+				const addr = await mirror.start();
+				const baseUrl = `http://127.0.0.1:${addr.port}`;
+				await fetch(`${baseUrl}/api/overview`);
+				await fetch(`${baseUrl}/api/overview`);
+				assert.ok(mirror.getState().breaker.consecutiveFailures >= 2, label);
+				// The raw error still reaches the server log, rate-limited to one line per interval
+				const logged = warnings.filter((m) => m.includes("ECONNREFUSED 203.0.113.5"));
+				assert.equal(logged.length, 1, label);
+				const status = await (await fetch(`${baseUrl}/api/status`)).json();
+				const text = JSON.stringify(status);
+				if (expose) {
+					assert.equal(status.upstreamPrimary, upstreamUrl, label);
+					assert.notEqual(status.hostname, "");
+					assert.match(status.circuitBreaker.lastError, /203\.0\.113\.5/);
+					assert.match(status.circuitBreaker.lastError, /upstream\.example\.test/);
+				} else {
+					assert.equal(status.upstreamPrimary, null, label);
+					assert.equal(status.hostname, "");
+					assert.equal(status.circuitBreaker.lastError, "upstream_error");
+					assert.ok(!text.includes("upstream.example.test"));
+					assert.ok(!text.includes("203.0.113.5"));
+				}
+			} finally {
+				await mirror.close();
+				removeDir(tmpDir);
+			}
+		}
+	} finally {
+		if (prevEnv === undefined) delete process.env.STATUS_EXPOSE_DETAILS;
+		else process.env.STATUS_EXPOSE_DETAILS = prevEnv;
+	}
+});
+
+test("VPS server: upstream errors are logged with their cause and rate-limited", async () => {
+	// A port that was just released, so connecting is refused like a real outage
+	const closed = await startHttpMock((_req, res) => res.end());
+	const closedUrl = closed.url;
+	await closed.close();
+
+	const warnings = [];
+	const tmpDir = makeTempDir();
+	const mirror = createMirrorServer({
+		host: "127.0.0.1",
+		port: 0,
+		dataDir: tmpDir,
+		upstreamPrimary: closedUrl,
+		syncEnabled: false,
+		statusExposeDetails: false,
+		upstreamErrorLogIntervalMs: 200,
+		logger: { info() {}, warn: (m) => warnings.push(m), error() {} },
+	});
+	try {
+		const addr = await mirror.start();
+		const baseUrl = `http://127.0.0.1:${addr.port}`;
+		const failures = () => warnings.filter((m) => m.startsWith("[upstream] request failed"));
+		await fetch(`${baseUrl}/api/overview`);
+		await fetch(`${baseUrl}/api/overview`);
+		assert.equal(mirror.getState().breaker.consecutiveFailures, 2);
+		assert.equal(failures().length, 1);
+		// Node's fetch only says "fetch failed"; the real reason lives in err.cause
+		assert.match(failures()[0], /ECONNREFUSED/);
+		assert.ok(failures()[0].includes("request failed /api/overview:"), failures()[0]);
+		await new Promise((resolve) => setTimeout(resolve, 250));
+		await fetch(`${baseUrl}/api/overview`);
+		assert.equal(mirror.getState().breaker.consecutiveFailures, 3);
+		assert.equal(failures().length, 2);
+		assert.match(failures()[1], /1 failures not logged/);
+		// The public status page still hides it
+		const status = await (await fetch(`${baseUrl}/api/status`)).json();
+		assert.equal(status.circuitBreaker.lastError, "upstream_error");
+	} finally {
+		await mirror.close();
+		removeDir(tmpDir);
+	}
+});
+
+test("VPS server: a new kind of upstream error is logged at once; timeouts and AggregateError causes are described", async () => {
+	const refused = () => {
+		const cause = new AggregateError(
+			[
+				Object.assign(new Error("connect ECONNREFUSED 198.51.100.7:443"), { code: "ECONNREFUSED" }),
+				Object.assign(new Error("connect ECONNREFUSED [2001:db8::7]:443"), { code: "ECONNREFUSED" }),
+			],
+			"",
+		);
+		cause.code = "ECONNREFUSED";
+		return new TypeError("fetch failed", { cause });
+	};
+	const script = [
+		async () => { throw refused(); },
+		async () => { throw refused(); },
+		async () => new Response("down", { status: 503 }),
+		async (_url, init) =>
+			new Promise((_resolve, reject) => {
+				init.signal.addEventListener("abort", () => reject(new DOMException("This operation was aborted", "AbortError")));
+			}),
+	];
+	let call = 0;
+	const fetchImpl = (url, init) => script[Math.min(call++, script.length - 1)](url, init);
+
+	for (const interval of [60_000, "not-a-number"]) {
+		call = 0;
+		const warnings = [];
+		const tmpDir = makeTempDir();
+		const mirror = createMirrorServer({
+			host: "127.0.0.1",
+			port: 0,
+			dataDir: tmpDir,
+			upstreamPrimary: "https://upstream.example.test",
+			upstreamTimeoutMs: 50,
+			syncEnabled: false,
+			statusExposeDetails: false,
+			fetchImpl,
+			upstreamErrorLogIntervalMs: interval,
+			logger: { info() {}, warn: (m) => warnings.push(m), error() {} },
+		});
+		try {
+			const addr = await mirror.start();
+			const baseUrl = `http://127.0.0.1:${addr.port}`;
+			// Distinct paths so the second request is not served from cache
+			for (const p of ["overview", "communityStats", "leaderboard"]) {
+				await fetch(`${baseUrl}/api/${p}`);
+			}
+			const logged = warnings.filter((m) => m.startsWith("[upstream] request failed"));
+			// refused (logged), refused (same kind: suppressed), HTTP 503 (new kind: logged at once)
+			assert.equal(logged.length, 2, `interval=${interval}: ${logged.join(" | ")}`);
+			assert.ok(logged[0].includes("198.51.100.7:443; connect ECONNREFUSED [2001:db8::7]:443"), logged[0]);
+			assert.ok(logged[1].includes("/api/leaderboard: Upstream returned HTTP 503 (1 failures not logged"), logged[1]);
+		} finally {
+			await mirror.close();
+			removeDir(tmpDir);
+		}
+	}
+
+	// Timeouts are reported as such, with the configured limit
+	const warnings = [];
+	const tmpDir = makeTempDir();
+	call = 3;
+	const mirror = createMirrorServer({
+		host: "127.0.0.1",
+		port: 0,
+		dataDir: tmpDir,
+		upstreamPrimary: "https://upstream.example.test",
+		upstreamTimeoutMs: 50,
+		syncEnabled: false,
+		statusExposeDetails: false,
+		fetchImpl,
+		logger: { info() {}, warn: (m) => warnings.push(m), error() {} },
+	});
+	try {
+		const addr = await mirror.start();
+		await fetch(`http://127.0.0.1:${addr.port}/api/overview`);
+		assert.ok(
+			warnings.some((m) => m === "[upstream] request failed /api/overview: timed out after 50 ms"),
+			warnings.join(" | "),
+		);
+	} finally {
+		await mirror.close();
+		removeDir(tmpDir);
+	}
+});
+
 test("Offline CSV importer: seeds SQLite from sponsorTimes.csv and lockCategories.csv with zero upstream", async () => {
 	const tmpDir = makeTempDir("bsb-import-");
 	const csvDir = path.join(tmpDir, "csv");
@@ -658,6 +877,7 @@ test("Offline CSV importer: seeds SQLite from sponsorTimes.csv and lockCategorie
 		upstreamPrimary: "http://127.0.0.1:1",
 		upstreamTimeoutMs: 200,
 		syncEnabled: false,
+		logger: { info() {}, warn() {}, error() {} },
 	});
 
 	try {

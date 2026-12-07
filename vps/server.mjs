@@ -65,6 +65,42 @@ async function readBodyBuffer(req, maxBytes = MAX_BODY_BYTES) {
 	return Buffer.concat(chunks);
 }
 
+// Node 的 fetch 失敗時 message 只有 "fetch failed"，真正原因（ECONNREFUSED、ENOTFOUND、
+// 憑證錯誤等）在 err.cause 裡，記日誌時一併帶出
+function describeError(err) {
+	if (!(err instanceof Error)) return String(err);
+	const cause = err.cause;
+	if (!cause || typeof cause !== "object") return err.message;
+	const code = typeof cause.code === "string" ? cause.code : "";
+	let causeMessage = typeof cause.message === "string" ? cause.message : "";
+	// 同時嘗試 IPv4 / IPv6 時 cause 是 AggregateError，message 可能是空的，改用各個子錯誤
+	if (!causeMessage && Array.isArray(cause.errors)) {
+		causeMessage = cause.errors
+			.map((e) => (e && typeof e.message === "string" ? e.message : ""))
+			.filter(Boolean)
+			.join("; ");
+	}
+	const detail =
+		code && causeMessage && !causeMessage.includes(code)
+			? `${code}: ${causeMessage}`
+			: causeMessage || code;
+	return detail && !err.message.includes(detail)
+		? `${err.message} (cause: ${detail})`
+		: err.message;
+}
+
+// 限流用的錯誤類型：HTTP 狀態碼、底層錯誤代碼，否則用訊息本身
+function errorKind(err) {
+	if (err && typeof err.status === "number") return `HTTP ${err.status}`;
+	const cause = err?.cause;
+	const code =
+		(typeof cause?.code === "string" && cause.code) ||
+		(Array.isArray(cause?.errors) && cause.errors.find((e) => typeof e?.code === "string")?.code) ||
+		(typeof err?.code === "string" && err.code);
+	if (code) return code;
+	return err instanceof Error ? err.message : String(err);
+}
+
 function parseArrayParam(searchParams, singularKey, pluralKey) {
 	const plural = searchParams.get(pluralKey);
 	if (plural !== null) {
@@ -101,6 +137,20 @@ export function createMirrorServer(options = {}) {
 		.trim()
 		.replace(/\/+$/, "");
 	const hasUpstream = Boolean(upstreamPrimary);
+	// 預設不在公開狀態頁輸出上游位址、主機名與錯誤原文；
+	// 設為 true / 1 / yes / on（不分大小寫）可恢復完整輸出；程式內傳入的非布林值也套用同一規則
+	const statusExposeDetailsRaw =
+		options.statusExposeDetails ?? process.env.STATUS_EXPOSE_DETAILS;
+	const statusExposeDetails =
+		typeof statusExposeDetailsRaw === "boolean"
+			? statusExposeDetailsRaw
+			: /^(1|true|yes|on)$/i.test(String(statusExposeDetailsRaw ?? "").trim());
+	const upstreamErrorLogIntervalRaw = Number(options.upstreamErrorLogIntervalMs ?? 60_000);
+	// 非法值改用 60 秒，避免限流永遠不放行、錯誤完全不進日誌
+	const upstreamErrorLogIntervalMs =
+		Number.isFinite(upstreamErrorLogIntervalRaw) && upstreamErrorLogIntervalRaw >= 0
+			? upstreamErrorLogIntervalRaw
+			: 60_000;
 	const upstreamTimeoutMs = Number(
 		options.upstreamTimeoutMs ?? process.env.UPSTREAM_TIMEOUT_MS ?? 5000,
 	);
@@ -155,9 +205,40 @@ export function createMirrorServer(options = {}) {
 		breaker.lastError = null;
 	}
 
-	function recordUpstreamFailure(err) {
+	// 公開狀態頁預設隱藏錯誤原文，因此原文寫進伺服器日誌。
+	// 同步器每個前綴的錯誤訊息都不同，所以按錯誤類型（HTTP 狀態碼、錯誤代碼、逾時）限流：
+	// 類型改變時立刻記錄，同類型每個間隔最多記一筆，並附上期間略過的次數；
+	// 長時間斷線時每個間隔仍會再記一次。
+	let upstreamErrorLoggedAt = 0;
+	let upstreamErrorLoggedKind = null;
+	let upstreamErrorsSuppressed = 0;
+
+	// context: { path, timedOut }，由 fetchFromUpstream 提供；同步器的錯誤訊息本身已含 URL
+	function recordUpstreamFailure(err, context = {}) {
 		breaker.consecutiveFailures += 1;
-		breaker.lastError = err instanceof Error ? err.message : String(err);
+		const message = err instanceof Error ? err.message : String(err);
+		const now = Date.now();
+		const kind = context.timedOut ? "timeout" : errorKind(err);
+		if (
+			kind !== upstreamErrorLoggedKind ||
+			now - upstreamErrorLoggedAt >= upstreamErrorLogIntervalMs
+		) {
+			const where = context.path ? ` ${context.path}` : "";
+			const detail = context.timedOut
+				? `timed out after ${upstreamTimeoutMs} ms`
+				: describeError(err);
+			const suppressed =
+				upstreamErrorsSuppressed > 0
+					? ` (${upstreamErrorsSuppressed} failures not logged since last message)`
+					: "";
+			logger.warn?.(`[upstream] request failed${where}: ${detail}${suppressed}`);
+			upstreamErrorLoggedAt = now;
+			upstreamErrorLoggedKind = kind;
+			upstreamErrorsSuppressed = 0;
+		} else {
+			upstreamErrorsSuppressed += 1;
+		}
+		breaker.lastError = message;
 		if (breaker.consecutiveFailures >= 3) {
 			const delay =
 				BREAKER_BACKOFF_MS[
@@ -186,13 +267,16 @@ export function createMirrorServer(options = {}) {
 			if (res.status >= 500) {
 				const err = new Error(`Upstream returned HTTP ${res.status}`);
 				err.status = res.status;
-				recordUpstreamFailure(err);
+				recordUpstreamFailure(err, { path: pathnameAndSearch });
 			} else {
 				recordUpstreamSuccess();
 			}
 			return res;
 		} catch (err) {
-			recordUpstreamFailure(err);
+			recordUpstreamFailure(err, {
+				path: pathnameAndSearch,
+				timedOut: controller.signal.aborted,
+			});
 			throw err;
 		} finally {
 			clearTimeout(timer);
@@ -950,14 +1034,22 @@ export function createMirrorServer(options = {}) {
 			db: 47,
 			startTime,
 			loadavg: os.loadavg().slice(1),
-			hostname: os.hostname(),
+			// 欄位與型別保持不變，隱藏時僅替換數值
+			hostname: statusExposeDetails ? os.hostname() : "",
 			upstreamConfigured: hasUpstream,
-			upstreamPrimary: upstreamPrimary || null,
+			upstreamPrimary: statusExposeDetails ? upstreamPrimary || null : null,
 			upstreamHealthy: isUpstreamHealthy(),
 			survivalMode: isSurvivalMode(),
 			serveStrategy,
 			survivalWrites,
-			circuitBreaker: { ...breaker },
+			circuitBreaker: {
+				...breaker,
+				// 錯誤原文可能含上游 URL、網域或 IP，隱藏時改為固定字串（null 保持 null）
+				lastError:
+					statusExposeDetails || breaker.lastError === null
+						? breaker.lastError
+						: "upstream_error",
+			},
 			sync: {
 				skipSegmentsSynced: skipCount,
 				skipSegmentsTotal: 65536,

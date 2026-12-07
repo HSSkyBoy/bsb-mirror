@@ -295,6 +295,8 @@ SYNC_CONCURRENCY=${SYNC_CONCURRENCY}
 SYNC_INTERVAL_HOURS=${SYNC_INTERVAL_HOURS}
 SYNC_SUPPLEMENTARY=${SYNC_SUPPLEMENTARY}
 MIN_FREE_DISK_MB=512
+# true / 1 / yes / on: show hostname, upstream address and raw upstream errors in /api/status, / and /mirror
+STATUS_EXPOSE_DETAILS=false
 EOF
 	chmod 600 "${CONFIG_FILE}"
 }

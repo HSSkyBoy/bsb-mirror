@@ -126,6 +126,7 @@ server {
 | `UPSTREAM_PRIMARY` | `""` | 上游位址；留空則純本地運行 |
 | `NON_INTERACTIVE` | `0` | 設為 `1` 跳過互動詢問，直接讀環境變數 |
 | `UPSTREAM_TIMEOUT_MS` | `5000` | 請求上游逾時（毫秒） |
+| `STATUS_EXPOSE_DETAILS` | `false` | 設為 `true` / `1` / `yes` / `on`（不分大小寫）時，`/api/status`、`/api/status/:field`、`/`、`/mirror` 輸出完整資訊。預設隱藏：欄位與型別不變，`hostname` 為 `""`、`upstreamPrimary` 為 `null`、`circuitBreaker.lastError` 有錯誤時為固定字串 `"upstream_error"`（無錯誤時仍為 `null`）；`/api/status/uptime` 不受影響。上游錯誤原文改寫入伺服器日誌（`logs/bsb-mirror.log` 或 `journalctl`），包含請求路徑、逾時與 `ECONNREFUSED` 等底層原因；同類錯誤每分鐘最多一筆並註明略過次數，錯誤類型改變時立即記錄。`bsb-mirrorctl status` 走的是同一個公開頁面，同樣會隱藏，排查時請看日誌。**行為變更**：舊版預設輸出完整資訊，升級後如需恢復，請在 `config.env` 加上 `STATUS_EXPOSE_DETAILS=true` |
 | `SERVE_STRATEGY` | `local-first` | `local-first`（優先本地 SQLite + 背景 SWR）或 `upstream-first` |
 | `CACHE_TTL_SEC` | `300` | 前綴快照背景刷新間隔（秒） |
 | `KV_TTL_SEC` | `300` | `/api/overview` 等統計快取刷新間隔（秒） |
