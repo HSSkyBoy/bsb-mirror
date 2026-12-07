@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
+import zlib from "node:zlib";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -417,6 +418,10 @@ test("VPS server: online read-through caching, filtering, survival outage mode, 
 			res.end(JSON.stringify(mockData.portVideo));
 		} else if (url.pathname === "/api/overview") {
 			res.end(JSON.stringify({ apiVersion: 1, totals: { segments: 3 } }));
+		} else if (url.pathname === "/api/contentLabels") {
+			res.end(JSON.stringify({ videoID: url.searchParams.get("videoID") }));
+		} else if (url.pathname === "/api/leaderboard") {
+			res.end(JSON.stringify({ sort: url.searchParams.get("sort") || "submissions" }));
 		} else if (url.pathname === "/api/ready") {
 			res.end("OK");
 		} else {
@@ -430,6 +435,7 @@ test("VPS server: online read-through caching, filtering, survival outage mode, 
 		port: 0,
 		dataDir: tmpDir,
 		upstreamPrimary: upstream.url,
+		kvMaxEntries: 100,
 		syncEnabled: false,
 		probeIntervalMs: 60_000,
 	});
@@ -449,6 +455,24 @@ test("VPS server: online read-through caching, filtering, survival outage mode, 
 		assert.equal((await fetch(`${baseUrl}/api/lockCategories/${prefix4}`)).status, 200);
 		assert.equal((await fetch(`${baseUrl}/api/portVideo/${prefix4}`)).status, 200);
 		assert.equal((await fetch(`${baseUrl}/api/overview`)).status, 200);
+
+		// Query params are forwarded verbatim and cached under distinct keys
+		const rSkips = await fetch(`${baseUrl}/api/leaderboard?sort=skips`);
+		assert.deepEqual(await rSkips.json(), { sort: "skips" });
+		const rDefault = await fetch(`${baseUrl}/api/leaderboard`);
+		assert.deepEqual(await rDefault.json(), { sort: "submissions" });
+
+		// Cache-busting query strings cannot grow kv_cache without bound.
+		// The cap is per path: flooding /api/overview?junk=N must not evict
+		// real entries of other paths, nor query-less fixed paths.
+		const labelKey = `/api/contentLabels?videoID=${bv1}`;
+		assert.equal((await fetch(`${baseUrl}${labelKey}`)).status, 200);
+		for (let i = 0; i < 250; i++) {
+			assert.equal((await fetch(`${baseUrl}/api/overview?junk=${i}`)).status, 200);
+		}
+		assert.ok(mirror.db.getStats().kvEntries < 220);
+		assert.notEqual(mirror.db.getKvCache("/api/overview"), null);
+		assert.notEqual(mirror.db.getKvCache(labelKey), null);
 
 		// Test >4 hex char filtering & category/cid filtering
 		const rLongPrefix = await fetch(
@@ -559,6 +583,232 @@ test("VPS server: online read-through caching, filtering, survival outage mode, 
 	} finally {
 		await mirror.close();
 		await upstream.close().catch(() => {});
+		removeDir(tmpDir);
+	}
+});
+
+test("VPS server: KV prune failure does not drop a fresh upstream response; bad KV_MAX_ENTRIES warns", async () => {
+	const upstream = await startHttpMock((req, res) => {
+		res.setHeader("Content-Type", "application/json");
+		res.end(JSON.stringify({ q: new URL(req.url, "http://x").search }));
+	});
+	const warnings = [];
+	const tmpDir = makeTempDir();
+	const mirror = createMirrorServer({
+		host: "127.0.0.1",
+		port: 0,
+		dataDir: tmpDir,
+		upstreamPrimary: upstream.url,
+		syncEnabled: false,
+		kvMaxEntries: 0,
+		logger: { info() {}, warn: (m) => warnings.push(m), error() {} },
+	});
+	try {
+		assert.ok(warnings.some((m) => m.includes("KV_MAX_ENTRIES=0")));
+		for (const huge of ["1e20", "99999999999999999", "0.5", "150.9", "0x1388", "5e3", "-200"]) {
+			const before = warnings.length;
+			const probeDir = makeTempDir();
+			const probe = createMirrorServer({
+				dataDir: probeDir,
+				syncEnabled: false,
+				kvMaxEntries: huge,
+				logger: { info() {}, warn: (m) => warnings.push(m), error() {} },
+			});
+			await probe.close();
+			removeDir(probeDir);
+			assert.ok(
+				warnings.slice(before).some((m) => m.includes(`KV_MAX_ENTRIES=${huge} is invalid`)),
+				huge,
+			);
+		}
+		{
+			const probeDir = makeTempDir();
+			const probe = createMirrorServer({
+				dataDir: probeDir,
+				syncEnabled: false,
+				kvMaxEntriesContentLabels: "abc",
+				logger: { info() {}, warn: (m) => warnings.push(m), error() {} },
+			});
+			await probe.close();
+			removeDir(probeDir);
+			assert.ok(
+				warnings.some((m) => m.includes("KV_MAX_ENTRIES_CONTENT_LABELS=abc is invalid; using default 50000")),
+			);
+		}
+		mirror.db.pruneKvPath = () => {
+			throw new Error("SQLITE_BUSY: database is locked");
+		};
+		const addr = await mirror.start();
+		await mirror.waitForStartupPrune();
+		warnings.length = 0;
+		const baseUrl = `http://127.0.0.1:${addr.port}`;
+		for (let i = 0; i < 101; i++) {
+			const r = await fetch(`${baseUrl}/api/overview?n=${i}`);
+			assert.equal(r.status, 200, `request ${i}`);
+			assert.equal(r.headers.get("X-BSB-Data-Source"), "upstream-live");
+			assert.deepEqual(await r.json(), { q: `?n=${i}` });
+		}
+		assert.ok(warnings.some((m) => m.includes("pruneKvPath failed")));
+	} finally {
+		await mirror.close();
+		await upstream.close();
+		removeDir(tmpDir);
+	}
+});
+
+test("DB: KV prune validates limits, honours per-path limits, and breaks updated_at ties deterministically", () => {
+	const tmpDir = makeTempDir();
+	const db = openMirrorDb(path.join(tmpDir, "kv.sqlite"));
+	const put = (key, at) => db.putKvCache(key, 200, "application/json", "{}", null, at);
+	try {
+		for (const bad of [undefined, null, 0, -1, 1.5, "5", Number.NaN, 1e20]) {
+			assert.throws(() => db.pruneKvPath("/api/x", bad), RangeError, String(bad));
+			assert.throws(() => db.planKvPrune(bad), RangeError, String(bad));
+		}
+		for (const bad of [undefined, "", "api/x", "/api/x?a=1"]) {
+			assert.throws(() => db.pruneKvPath(bad, 2), TypeError, String(bad));
+		}
+		for (const bad of [null, [], "x"]) {
+			assert.throws(() => db.planKvPrune(2, bad), TypeError, JSON.stringify(bad));
+		}
+		for (const bad of [0, 1.5, "5"]) {
+			assert.throws(() => db.planKvPrune(2, { "/api/y": bad }), RangeError, String(bad));
+		}
+		for (const bad of [undefined, 0, 1.5]) {
+			assert.throws(() => db.runKvPrunePlan(bad), RangeError, String(bad));
+		}
+		// Same updated_at for every row: survivors must not depend on scan order
+		for (let i = 0; i < 5; i++) put(`/api/x?n=${i}`, 1000);
+		put("/api/x", 1);
+		// Neighbouring paths that share the "/api/x" prefix must not be touched
+		for (let i = 0; i < 5; i++) put(`/api/x/list?n=${i}`, i);
+		assert.equal(db.pruneKvPath("/api/x", 2), 3);
+		assert.ok(db.getKvCache("/api/x?n=4"));
+		assert.ok(db.getKvCache("/api/x?n=3"));
+		assert.equal(db.getKvCache("/api/x?n=2"), null);
+		assert.ok(db.getKvCache("/api/x"), "query-less key is never evicted");
+		assert.equal(db.getStats().kvEntries, 8);
+		assert.equal(db.pruneKvPath("/api/x", 2), 0);
+
+		// planKvPrune applies per-path limits and the same tie-breaker
+		for (let i = 0; i < 5; i++) put(`/api/y?n=${i}`, 1000);
+		assert.equal(db.planKvPrune(1, { "/api/y": 3 }), 1 + 4 + 2);
+		while (!db.runKvPrunePlan(100).done) {}
+		assert.ok(db.getKvCache("/api/x?n=4"));
+		assert.equal(db.getKvCache("/api/x?n=3"), null);
+		assert.ok(db.getKvCache("/api/x/list?n=4"));
+		assert.equal(db.getKvCache("/api/x/list?n=3"), null);
+		assert.ok(db.getKvCache("/api/y?n=2"));
+		assert.equal(db.getKvCache("/api/y?n=1"), null);
+		assert.ok(db.getKvCache("/api/x"));
+	} finally {
+		db.close();
+		removeDir(tmpDir);
+	}
+});
+
+test("DB: planKvPrune sorts once, then runKvPrunePlan deletes in batches and skips rows updated after planning", () => {
+	const tmpDir = makeTempDir();
+	const db = openMirrorDb(path.join(tmpDir, "kv.sqlite"));
+	const put = (key, at) => db.putKvCache(key, 200, "application/json", "{}", null, at);
+	try {
+		for (let i = 0; i < 12; i++) put(`/api/x?n=${i}`, i);
+		assert.equal(db.planKvPrune(2), 10);
+		// A row refreshed after planning must survive even though it was planned for deletion
+		put("/api/x?n=0", 100);
+		const batches = [];
+		for (;;) {
+			const { removed, done } = db.runKvPrunePlan(4);
+			batches.push(removed);
+			if (done) break;
+		}
+		// 10 planned rows in batches of 4; the refreshed one is skipped (and VACUUM-safe, see below)
+		assert.equal(batches.length, 3);
+		assert.ok(batches.every((n) => n <= 4));
+		assert.equal(batches.reduce((a, b) => a + b, 0), 9);
+		assert.ok(db.getKvCache("/api/x?n=0"));
+		assert.ok(db.getKvCache("/api/x?n=11"));
+		assert.ok(db.getKvCache("/api/x?n=10"));
+		assert.equal(db.getKvCache("/api/x?n=9"), null);
+		assert.equal(db.getStats().kvEntries, 3);
+		assert.equal(db.planKvPrune(1000), 0);
+	} finally {
+		db.close();
+		removeDir(tmpDir);
+	}
+});
+
+test("DB: KV prune plan targets cache keys, so VACUUM renumbering rowids cannot delete other rows", async () => {
+	const { DatabaseSync } = await import("node:sqlite");
+	const tmpDir = makeTempDir();
+	const file = path.join(tmpDir, "kv.sqlite");
+	const db = openMirrorDb(file);
+	const put = (key, at) => db.putKvCache(key, 200, "application/json", "{}", null, at);
+	try {
+		for (let i = 0; i < 5; i++) put(`/api/x?n=${i}`, 1);
+		assert.equal(db.planKvPrune(2), 3);
+		// Another connection removes a row, adds unrelated rows with the same updated_at, and vacuums
+		const other = new DatabaseSync(file);
+		other.exec("DELETE FROM kv_cache WHERE cache_key = '/api/x?n=0'");
+		const ins = other.prepare(
+			"INSERT INTO kv_cache (cache_key, status, content_type, payload_gz, etag, updated_at) VALUES (?, 200, 'a', ?, NULL, 1)",
+		);
+		for (let i = 0; i < 5; i++) ins.run(`/api/a${i}`, zlib.gzipSync("{}"));
+		other.exec("VACUUM");
+		// VACUUM may renumber rowids of tables without an INTEGER PRIMARY KEY; force the worst case:
+		// the freed rowid of a planned row now belongs to an unrelated row with the same updated_at
+		other.exec("UPDATE kv_cache SET rowid = 1 WHERE cache_key = '/api/a0' AND NOT EXISTS (SELECT 1 FROM kv_cache WHERE rowid = 1)");
+		assert.equal(other.prepare("SELECT cache_key FROM kv_cache WHERE rowid = 1").get().cache_key, "/api/a0");
+		other.close();
+		while (!db.runKvPrunePlan(100).done) {}
+		for (let i = 0; i < 5; i++) assert.ok(db.getKvCache(`/api/a${i}`) !== null, `/api/a${i}`);
+		assert.equal(db.getKvCache("/api/x?n=1"), null);
+		assert.equal(db.getKvCache("/api/x?n=2"), null);
+		assert.ok(db.getKvCache("/api/x?n=3"));
+		assert.ok(db.getKvCache("/api/x?n=4"));
+	} finally {
+		db.close();
+		removeDir(tmpDir);
+	}
+});
+
+test("VPS server: start() prunes accumulated KV entries in the background after listening", async () => {
+	const tmpDir = makeTempDir();
+	const db = openMirrorDb(path.join(tmpDir, "bsb-mirror.sqlite"));
+	for (let i = 0; i < 150; i++) {
+		db.putKvCache(`/api/overview?n=${i}`, 200, "application/json", "{}", null, i);
+	}
+	db.putKvCache("/api/overview", 200, "application/json", "{}", null, 0);
+	// Per-video path has its own (larger) limit, so 150 rows stay
+	for (let i = 0; i < 150; i++) {
+		db.putKvCache(`/api/contentLabels?videoID=BV${i}`, 200, "application/json", "{}", null, i);
+	}
+	db.close();
+
+	const infos = [];
+	const mirror = createMirrorServer({
+		host: "127.0.0.1",
+		port: 0,
+		dataDir: tmpDir,
+		syncEnabled: false,
+		kvMaxEntries: 100,
+		logger: { info: (m) => infos.push(m), warn() {}, error() {} },
+	});
+	try {
+		assert.equal(mirror.db.getStats().kvEntries, 301);
+		const addr = await mirror.start();
+		// Listening and readiness do not wait for the prune
+		assert.equal(mirror.db.getStats().kvEntries, 301);
+		assert.equal((await fetch(`http://127.0.0.1:${addr.port}/api/ready`)).status, 200);
+		assert.equal(await mirror.waitForStartupPrune(), 50);
+		assert.equal(mirror.db.getStats().kvEntries, 251);
+		assert.ok(mirror.db.getKvCache("/api/contentLabels?videoID=BV0"));
+		assert.ok(mirror.db.getKvCache("/api/overview"));
+		assert.ok(mirror.db.getKvCache("/api/overview?n=149"));
+		assert.equal(mirror.db.getKvCache("/api/overview?n=49"), null);
+		assert.ok(infos.some((m) => m.includes("pruned 50 cached entries on startup")));
+	} finally {
+		await mirror.close();
 		removeDir(tmpDir);
 	}
 });

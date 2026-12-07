@@ -81,6 +81,34 @@ function parseArrayParam(searchParams, singularKey, pluralKey) {
 	return null;
 }
 
+const KV_MAX_ENTRIES_DEFAULT = 5000;
+// /api/contentLabels 以影片為單位（?videoID=），正常流量下不同參數的數量遠多於統計類路徑，
+// 每筆回應也很小，因此預設上限較高
+const KV_MAX_ENTRIES_CONTENT_LABELS_DEFAULT = 50_000;
+const KV_MAX_ENTRIES_MIN = 100;
+
+// 啟動清理每批最多刪除的筆數；計畫只排序一次，之後每批依主鍵刪除，批次之間讓出事件循環
+const KV_STARTUP_PRUNE_BATCH = 10_000;
+
+// KV 上限設定：未設定時用預設值；不是純十進位正整數（含小數、0x、5e3 等寫法）或超出安全整數範圍時用預設值，
+// 低於下限時調整為下限，調整時記警告
+function resolveKvLimit(name, raw, defaultValue, logger) {
+	if (raw === undefined || raw === null || String(raw).trim() === "") {
+		return defaultValue;
+	}
+	const text = String(raw).trim();
+	const parsed = /^\d+$/.test(text) ? Number(text) : Number.NaN;
+	if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+		logger.warn?.(`[kv] ${name}=${raw} is invalid; using default ${defaultValue}`);
+		return defaultValue;
+	}
+	if (parsed < KV_MAX_ENTRIES_MIN) {
+		logger.warn?.(`[kv] ${name}=${raw} is below minimum; using ${KV_MAX_ENTRIES_MIN}`);
+		return KV_MAX_ENTRIES_MIN;
+	}
+	return parsed;
+}
+
 function generateSegmentUuid() {
 	// 65 hex characters matching bsb-server's /^[a-f0-9]{65}$/ format
 	return `${crypto.randomBytes(32).toString("hex")}0`;
@@ -118,6 +146,25 @@ export function createMirrorServer(options = {}) {
 	const probeIntervalMs = Number(options.probeIntervalMs ?? 60_000);
 	const fetchImpl = options.fetchImpl || globalThis.fetch;
 	const logger = options.logger || console;
+
+	const kvMaxEntries = resolveKvLimit(
+		"KV_MAX_ENTRIES",
+		options.kvMaxEntries ?? process.env.KV_MAX_ENTRIES,
+		KV_MAX_ENTRIES_DEFAULT,
+		logger,
+	);
+	const kvPathLimits = {
+		"/api/contentLabels": resolveKvLimit(
+			"KV_MAX_ENTRIES_CONTENT_LABELS",
+			options.kvMaxEntriesContentLabels ??
+				process.env.KV_MAX_ENTRIES_CONTENT_LABELS,
+			KV_MAX_ENTRIES_CONTENT_LABELS_DEFAULT,
+			logger,
+		),
+	};
+	let kvPutsSincePrune = 0;
+	// 自上次清理以來有新寫入、帶查詢參數的路徑；例行清理只處理這些路徑
+	const kvDirtyPaths = new Set();
 
 	const db = openMirrorDb(dbPath);
 	const startTime = Date.now();
@@ -706,6 +753,20 @@ export function createMirrorServer(options = {}) {
 						...corsHeaders({ "X-BSB-Data-Source": "upstream-live" }),
 					});
 					res.end(isHead ? undefined : buf);
+					// 回應送出後再清理；清理失敗只記日誌，不影響本次請求
+					if (url.search) kvDirtyPaths.add(url.pathname);
+					kvPutsSincePrune += 1;
+					if (kvPutsSincePrune >= 100) {
+						kvPutsSincePrune = 0;
+						for (const p of kvDirtyPaths) {
+							try {
+								db.pruneKvPath(p, kvPathLimits[p] ?? kvMaxEntries);
+							} catch (err) {
+								logger.warn?.(`[kv] pruneKvPath failed: ${err?.message || err}`);
+							}
+						}
+						kvDirtyPaths.clear();
+					}
 					return;
 				}
 			} catch {
@@ -1244,6 +1305,34 @@ export function createMirrorServer(options = {}) {
 	server.keepAliveTimeout = 65_000;
 	server.headersTimeout = 66_000;
 
+	let closing = false;
+	let startupPrune = Promise.resolve(0);
+
+	// 啟動後在背景分批清理，處理舊版本或上限調小後已累積的快取；
+	// 不阻塞監聽與就緒檢查，關閉時中止
+	async function pruneKvCacheOnStartup() {
+		let total = 0;
+		try {
+			await new Promise((resolve) => setImmediate(resolve));
+			if (closing) return 0;
+			// 只排序一次；之後每批依主鍵刪除，不再重新排序整張表
+			if (db.planKvPrune(kvMaxEntries, kvPathLimits) > 0) {
+				while (!closing) {
+					const { removed, done } = db.runKvPrunePlan(KV_STARTUP_PRUNE_BATCH);
+					total += removed;
+					if (done) break;
+					await new Promise((resolve) => setImmediate(resolve));
+				}
+			}
+		} catch (err) {
+			logger.warn?.(`[kv] startup prune failed: ${err?.message || err}`);
+		}
+		if (total > 0) {
+			logger.info?.(`[kv] pruned ${total} cached entries on startup`);
+		}
+		return total;
+	}
+
 	async function start() {
 		await new Promise((resolve, reject) => {
 			server.once("error", reject);
@@ -1259,10 +1348,13 @@ export function createMirrorServer(options = {}) {
 				"[bsb-mirror] No UPSTREAM_PRIMARY configured; running in standalone local-only mode.",
 			);
 		}
+		startupPrune = pruneKvCacheOnStartup();
 		return server.address();
 	}
 
 	async function close() {
+		closing = true;
+		await startupPrune;
 		clearInterval(probeTimer);
 		await syncer.stop();
 		await new Promise((resolve) => {
@@ -1277,6 +1369,7 @@ export function createMirrorServer(options = {}) {
 		syncer,
 		start,
 		close,
+		waitForStartupPrune: () => startupPrune,
 		getState: () => ({
 			isUpstreamHealthy: isUpstreamHealthy(),
 			isSurvivalMode: isSurvivalMode(),
