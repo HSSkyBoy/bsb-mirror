@@ -4,6 +4,11 @@
 
 const DEFAULT_MULTI_CACHEABLE_TIMEOUT_MS = 3000;
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 5000;
+// 唯讀端點邊緣快取時間（秒）。分段資料變動不頻繁，20 分鐘換取命中率；
+// 可用 BSB_EDGE_CACHE_TTL_SEC 覆寫，設 0 停用 Cache API 快取。
+const DEFAULT_EDGE_CACHE_TTL_SEC = 1200;
+const EDGE_CACHE_NAMESPACE = "bsb-mirror-v1";
+const MAX_EDGE_CACHE_TTL_SEC = 3600;
 
 // 唯讀且適合短時邊緣快取的 API 路徑前綴（/api/update 為版本檢查，保持 no-store）
 const CACHEABLE_PREFIXES = [
@@ -75,6 +80,40 @@ function hasSkipCacheHeader(request) {
 	if (!val) return false;
 	const normalized = val.trim().toLowerCase();
 	return normalized === "1" || normalized === "true";
+}
+
+function getEdgeCacheTtlSec(env) {
+	const raw = getRawEnv(env, "BSB_EDGE_CACHE_TTL_SEC", "");
+	if (raw) {
+		const parsed = Number(raw);
+		if (Number.isFinite(parsed) && parsed >= 0)
+			return Math.min(Math.floor(parsed), MAX_EDGE_CACHE_TTL_SEC);
+	}
+	return DEFAULT_EDGE_CACHE_TTL_SEC;
+}
+
+// EdgeOne 的函式回應不會只靠 s-maxage 進站點快取，必須顯式用 Cache API。
+// 用非 default 命名空間走「邊緣函式獨立快取」，否則 put 會被拒（forbidden cdn cache）。
+async function openEdgeCache() {
+	try {
+		if (typeof caches === "undefined" || !caches?.open) return null;
+		return await caches.open(EDGE_CACHE_NAMESPACE);
+	} catch {
+		return null;
+	}
+}
+
+// 規範化快取鍵：參數排序，避免同一查詢因參數順序不同打散快取。
+function buildCacheKey(url) {
+	const params = [...url.searchParams.entries()].sort(([a], [b]) =>
+		a < b ? -1 : a > b ? 1 : 0,
+	);
+	const search = params.length
+		? `?${new URLSearchParams(params).toString()}`
+		: "";
+	return new Request(`${url.origin}${url.pathname}${search}`, {
+		method: "GET",
+	});
 }
 
 function corsHeaders(extra = {}) {
@@ -190,7 +229,7 @@ async function fetchUpstream(origin, pathname, search, method, headers, body, ti
 
 function buildClientResponse(
 	upstreamRes,
-	{ method, cacheable, skipCache, upstreamLabel },
+	{ method, cacheable, skipCache, upstreamLabel, edgeCacheTtlSec },
 ) {
 	const headers = new Headers();
 	for (const [key, value] of upstreamRes.headers.entries()) {
@@ -219,12 +258,16 @@ function buildClientResponse(
 	if (
 		!skipCache &&
 		cacheable &&
+		edgeCacheTtlSec > 0 &&
 		(upstreamRes.status === 200 || upstreamRes.status === 404)
 	) {
-		const sMaxAge = upstreamRes.status === 200 ? 60 : 30;
+		const sMaxAge =
+			upstreamRes.status === 200
+				? edgeCacheTtlSec
+				: Math.min(300, edgeCacheTtlSec);
 		headers.set(
 			"Cache-Control",
-			`public, max-age=30, s-maxage=${sMaxAge}, stale-while-revalidate=120, stale-if-error=86400`,
+			`public, max-age=30, s-maxage=${sMaxAge}, stale-while-revalidate=300, stale-if-error=86400`,
 		);
 	} else {
 		headers.set("Cache-Control", "no-store");
@@ -341,6 +384,36 @@ export async function handleBsbRequest(context) {
 		);
 	}
 
+	const edgeCacheTtlSec = getEdgeCacheTtlSec(env);
+	const useEdgeCache =
+		cacheable &&
+		!skipCache &&
+		method === "GET" &&
+		edgeCacheTtlSec > 0 &&
+		!request.headers.get("authorization") &&
+		!request.headers.get("cookie") &&
+		!/no-cache|no-store/.test(request.headers.get("cache-control") || "") &&
+		!request.headers.get("if-none-match") &&
+		!request.headers.get("if-modified-since");
+	const edgeCache = useEdgeCache ? await openEdgeCache() : null;
+	const cacheKey = edgeCache ? buildCacheKey(url) : null;
+	if (edgeCache && cacheKey) {
+		try {
+			const hit = await edgeCache.match(cacheKey);
+			if (hit) {
+				const headers = new Headers(hit.headers);
+				headers.set("X-BSB-Cache", "hit");
+				return new Response(hit.body, {
+					status: hit.status,
+					statusText: hit.statusText,
+					headers,
+				});
+			}
+		} catch {
+			// 快取讀取失敗不影響回源
+		}
+	}
+
 	const timeoutMs = getUpstreamTimeoutMs(env, cacheable, upstreams.length);
 	const upstreamHeaders = buildUpstreamHeaders(request);
 	const body =
@@ -361,12 +434,30 @@ export async function handleBsbRequest(context) {
 				timeoutMs,
 			);
 			if (res.status < 500 || isLast) {
-				return buildClientResponse(res, {
+				const response = buildClientResponse(res, {
 					method,
 					cacheable,
 					skipCache,
 					upstreamLabel: label,
+					edgeCacheTtlSec,
 				});
+				const storable =
+					edgeCache &&
+					cacheKey &&
+					(res.status === 200 || res.status === 404) &&
+					!res.headers.get("set-cookie") &&
+					res.headers.get("vary") !== "*";
+				if (storable) {
+					const stored = response.clone();
+					const put = edgeCache.put(cacheKey, stored).catch((err) => {
+						console.error("[bsb-mirror] edge cache put failed", String(err));
+					});
+					if (typeof context.waitUntil === "function") {
+						context.waitUntil(put);
+					}
+					response.headers.set("X-BSB-Cache", "miss");
+				}
+				return response;
 			}
 			lastError = new Error(`Upstream ${label} returned HTTP ${res.status}`);
 		} catch (err) {

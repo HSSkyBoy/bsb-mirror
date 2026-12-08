@@ -24,7 +24,7 @@
    * **純本地模式**：留空 `UPSTREAM_PRIMARY`，透過 `bsb-mirrorctl import` 匯入公開的 CSV / `.zip` 資料庫，或當成全新節點獨立讀寫。
    * **上游同步模式**：填入自訂的 `UPSTREAM_PRIMARY` 後預設採 **按需回源 + 本地 SQLite 持久快取 + 背景 SWR（強 ETag `304`）**（`SYNC_MODE=on-demand`），**不會**週期性掃描 65,536 個前綴造成上游負擔；主站連不上時自動改由本地 SQLite 接手查詢。如需全庫預熱或定期同步，建議使用 `bsb-mirrorctl import` 匯入 `database.zip`，或設定 `SYNC_DUMP_URL`（每次僅發 1 個條件 `304` 請求下載同步）。
 2. **EdgeOne 邊緣代理（`functions/`）**
-   部署在 Tencent EdgeOne Makers，負責短時邊緣快取（`s-maxage=60`、`stale-if-error=86400`）與多上游故障切換。未填任何上游環境變數時，`/api/*` 會直接回傳 `503 upstream_not_configured`。
+   部署在 Tencent EdgeOne Makers，負責邊緣快取（Cache API 顯式寫入，預設 20 分鐘、`stale-if-error=86400`）與多上游故障切換。未填任何上游環境變數時，`/api/*` 會直接回傳 `503 upstream_not_configured`。
 
 ```text
 Client / BiliFlashDrop
@@ -169,6 +169,7 @@ server {
 | `BSB_WRITE_PRIMARY_FIRST` | `true` | `vps-first` 模式下，寫入請求是否仍優先送往 `BSB_PRIMARY_ORIGIN` |
 | `BSB_ROOT_REDIRECT` | `""` | `/` 跳轉目標（留空且無 `BSB_PRIMARY_ORIGIN` 時回傳 JSON 狀態） |
 | `BSB_UPSTREAM_TIMEOUT_MS` | `3000` / `5000` | 單次上游逾時（毫秒）；多上游可快取讀取預設 `3000` |
+| `BSB_EDGE_CACHE_TTL_SEC` | `1200` | 唯讀端點邊緣快取秒數（預設 20 分鐘）；設 `0` 停用 Cache API 快取 |
 
 </details>
 
@@ -179,7 +180,7 @@ server {
 * **相容端點**：`/api/skipSegments`（`?videoID=` 與 `/:prefix` 4–32 位前綴、`cid`、`categories`、`actionTypes`）、`/api/videoLabels`、`/api/lockCategories`、`/api/portVideo`、`/api/overview`、`/api/communityStats`、`/api/leaderboard`、`/api/ready`、`/api/capabilities`、`/api/status`（含 `/api/status/uptime` 純文字數值回應，直接相容 PiliPlus 等客戶端狀態檢測，無需在 Nginx 額外偽造）、`/mirror`。
 * **提交與投票**：上游在線時，寫入請求（`POST /api/skipSegments`、`voteOnSponsorTime`）預設優先轉發給主伺服器；若未設上游或上游斷線（且 `SURVIVAL_WRITES=true`），會改存進本地 SQLite 並立刻在查詢結果合併生效（總票數 `<= -2` 自動隱藏）。本地寫入僅保留在當前節點，不會回推給上游。
 * **EdgeOne 快取規則**：
-  * 唯讀端點：`s-maxage=60`（404 為 `30`）、`stale-while-revalidate=120, stale-if-error=86400`，保留 `304 Not Modified`、`ETag` 與 CORS 標頭。
+  * 唯讀端點：函式以 Cache API（非 `default` 命名空間的邊緣函式獨立快取）顯式寫入，預設 `s-maxage=1200`（20 分鐘，404 為 `300`）、`stale-while-revalidate=300, stale-if-error=86400`；只靠 `s-maxage` 響應頭不會讓函式回應進站點快取。快取鍵會規範化參數順序，命中/未命中以 `X-BSB-Cache: hit|miss` 標示，保留 `304 Not Modified`、`ETag` 與 CORS 標頭。
   * `/api/update`、寫入端點及帶有 `X-SKIP-CACHE: 1` 的請求：強制 `Cache-Control: no-store`。
 
 ---
