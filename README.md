@@ -129,6 +129,8 @@ server {
 | `SERVE_STRATEGY` | `local-first` | `local-first`（優先本地 SQLite + 背景 SWR）或 `upstream-first` |
 | `CACHE_TTL_SEC` | `300` | 前綴快照背景刷新間隔（秒） |
 | `KV_TTL_SEC` | `300` | `/api/overview` 等統計快取刷新間隔（秒） |
+| `KV_MAX_ENTRIES` | `5000` | 帶查詢參數的統計快取**每個路徑**最多保留筆數，超出時淘汰該路徑最近最少更新的；不帶參數的固定路徑不受影響。每 100 次寫入清理一次有新寫入的路徑，服務啟動後也會在背景分批清理一次。最小值 `100`（低於時調整為 `100`），`0`、小數、非十進位整數（如 `0x64`、`5e3`）或過大的值視為預設值，兩者都會記警告日誌 |
+| `KV_MAX_ENTRIES_CONTENT_LABELS` | `50000` | `/api/contentLabels?videoID=...` 的上限（以影片為單位，正常流量下數量遠多於其他路徑），規則同 `KV_MAX_ENTRIES`。注意：刷同一路徑的隨機參數仍可能擠掉該路徑的正常快取，影響上游離線時的備援 |
 | `SURVIVAL_WRITES` | `true` | 無上游或上游離線時是否允許本地提交與投票 |
 | `SYNC_MODE` | `on-demand`（有 `SYNC_DUMP_URL` 時為 `dump`） | `on-demand`（僅按需回源 + SWR，不主動掃庫）、`dump`（定期單檔條件請求 `SYNC_DUMP_URL`）、`once`（僅首次單輪匯入，不週期重複）或 `off` |
 | `SYNC_DUMP_URL` | `""` | 單檔 `database.zip` 下載位址；搭配 `SYNC_MODE=dump` 透過 `If-None-Match` / `If-Modified-Since` 條件更新 |

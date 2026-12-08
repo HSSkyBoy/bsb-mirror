@@ -150,6 +150,52 @@ export function openMirrorDb(dbPath) {
 			updated_at = excluded.updated_at
 	`);
 
+	// 帶查詢參數的 KV 快取按路徑分組，依 updated_at 由新到舊排名；
+	// 每個路徑的上限可用 JSON 物件 { "/api/path": n } 個別指定，未指定的用預設上限
+	const kvOverLimitSql = `
+		SELECT cache_key, updated_at FROM (
+			SELECT cache_key, updated_at,
+				substr(cache_key, 1, instr(cache_key, '?') - 1) AS kv_path,
+				ROW_NUMBER() OVER (
+					PARTITION BY substr(cache_key, 1, instr(cache_key, '?') - 1)
+					ORDER BY updated_at DESC, cache_key DESC
+				) AS rn
+			FROM kv_cache WHERE instr(cache_key, '?') > 0
+		)
+		WHERE rn > COALESCE((SELECT value FROM json_each(?) WHERE key = kv_path), ?)
+	`;
+	// 單一路徑的例行清理：鍵為 "<path>?..." 的列落在主鍵範圍 ["<path>?", "<path>@") 內
+	// （'@' 是 '?' 的下一個字元），計數走主鍵索引，不需要排序整張表
+	const stmtCountKvPath = sqlite.prepare(
+		"SELECT COUNT(*) AS cnt FROM kv_cache WHERE cache_key >= ? AND cache_key < ?",
+	);
+	const stmtPruneKvPath = sqlite.prepare(`
+		DELETE FROM kv_cache WHERE rowid IN (
+			SELECT rowid FROM kv_cache WHERE cache_key >= ? AND cache_key < ?
+			ORDER BY updated_at ASC, cache_key ASC LIMIT ?
+		)
+	`);
+	sqlite.exec(
+		// 計畫記錄 cache_key 而不是 rowid：kv_cache 以 TEXT 為主鍵，rowid 可能因 VACUUM 重新編號
+		"CREATE TEMP TABLE IF NOT EXISTS kv_prune_plan (seq INTEGER PRIMARY KEY, cache_key TEXT NOT NULL, updated_at INTEGER NOT NULL)",
+	);
+	const stmtClearKvPlan = sqlite.prepare("DELETE FROM kv_prune_plan");
+	const stmtFillKvPlan = sqlite.prepare(
+		`INSERT INTO kv_prune_plan (cache_key, updated_at) ${kvOverLimitSql}`,
+	);
+	// 只刪除計畫建立後沒有再被更新過的列（updated_at 不變），避免刪掉剛寫入的資料
+	const stmtRunKvPlan = sqlite.prepare(`
+		DELETE FROM kv_cache WHERE cache_key IN (
+			SELECT p.cache_key FROM (
+				SELECT cache_key, updated_at FROM kv_prune_plan ORDER BY seq LIMIT ?
+			) AS p
+			WHERE p.updated_at = (SELECT updated_at FROM kv_cache AS k WHERE k.cache_key = p.cache_key)
+		)
+	`);
+	const stmtShiftKvPlan = sqlite.prepare(
+		"DELETE FROM kv_prune_plan WHERE seq IN (SELECT seq FROM kv_prune_plan ORDER BY seq LIMIT ?)",
+	);
+
 	const stmtGetMeta = sqlite.prepare("SELECT value FROM meta WHERE key = ?");
 	const stmtSetMeta = sqlite.prepare(`
 		INSERT INTO meta (key, value) VALUES (?, ?)
@@ -406,6 +452,64 @@ export function openMirrorDb(dbPath) {
 		);
 	}
 
+	function assertPositiveInt(name, value) {
+		if (!Number.isSafeInteger(value) || value < 1) {
+			throw new RangeError(`${name} must be a positive integer, got ${value}`);
+		}
+	}
+
+	function kvLimitArgs(maxEntries, pathLimits) {
+		assertPositiveInt("maxEntries", maxEntries);
+		if (pathLimits === null || typeof pathLimits !== "object" || Array.isArray(pathLimits)) {
+			throw new TypeError("pathLimits must be a plain object");
+		}
+		for (const [p, n] of Object.entries(pathLimits)) assertPositiveInt(`pathLimits[${p}]`, n);
+		return [JSON.stringify(pathLimits), maxEntries];
+	}
+
+	// 帶查詢參數的 KV 快取按路徑分別計算，每個路徑只保留最近更新的 limit 筆
+	// （updated_at 相同時以 cache_key 決定）；刷某個路徑的隨機參數只會淘汰該路徑自己的舊資料；
+	// 不帶參數的固定路徑永不淘汰。非法上限直接拋錯，避免誤刪幾乎全部快取。回傳刪除的筆數。
+	function pruneKvPath(pathname, limit) {
+		if (typeof pathname !== "string" || !pathname.startsWith("/") || pathname.includes("?")) {
+			throw new TypeError(`pathname must be a path without query, got ${pathname}`);
+		}
+		assertPositiveInt("limit", limit);
+		const lo = `${pathname}?`;
+		const hi = `${pathname}@`;
+		const excess = Number(stmtCountKvPath.get(lo, hi).cnt) - limit;
+		if (excess <= 0) return 0;
+		return Number(stmtPruneKvPath.run(lo, hi, excess).changes);
+	}
+
+	// 所有路徑一起清理（啟動時處理舊版本累積的快取）。存量可能很大，因此分批：
+	// planKvPrune 只排序一次，把超出上限的列記進暫存表；
+	// 之後每次 runKvPrunePlan 依主鍵刪除最多 batchSize 筆，不再重新排序。
+	function planKvPrune(maxEntries, pathLimits = {}) {
+		const args = kvLimitArgs(maxEntries, pathLimits);
+		stmtClearKvPlan.run();
+		return Number(stmtFillKvPlan.run(...args).changes);
+	}
+
+	// 回傳 { removed, done }；done 為 true 表示計畫已執行完
+	function runKvPrunePlan(batchSize) {
+		assertPositiveInt("batchSize", batchSize);
+		sqlite.exec("BEGIN IMMEDIATE");
+		try {
+			const removed = Number(stmtRunKvPlan.run(batchSize).changes);
+			const shifted = Number(stmtShiftKvPlan.run(batchSize).changes);
+			sqlite.exec("COMMIT");
+			return { removed, done: shifted < batchSize };
+		} catch (err) {
+			try {
+				sqlite.exec("ROLLBACK");
+			} catch {
+				// ignore
+			}
+			throw err;
+		}
+	}
+
 	function healthCheck() {
 		const row = stmtHealth.get();
 		return Boolean(row && row.ok === 1);
@@ -486,6 +590,9 @@ export function openMirrorDb(dbPath) {
 		getLocalVotesMap,
 		getKvCache,
 		putKvCache,
+		pruneKvPath,
+		planKvPrune,
+		runKvPrunePlan,
 		getMeta,
 		setMeta,
 		incrementMeta,
