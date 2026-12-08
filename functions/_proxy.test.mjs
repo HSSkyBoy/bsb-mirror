@@ -85,3 +85,51 @@ test("BSB_EDGE_CACHE_TTL_SEC=0 disables edge cache", async () => {
 		delete globalThis.caches;
 	}
 });
+
+test("TTL=0 returns no-store and 404 is cached", async () => {
+	const store = new Map();
+	globalThis.caches = {
+		async open() {
+			return {
+				async match(key) {
+					const hit = store.get(key.url);
+					return hit ? hit.clone() : undefined;
+				},
+				async put(key, res) {
+					store.set(key.url, res);
+				},
+			};
+		},
+	};
+	const originalFetch = globalThis.fetch;
+	let calls = 0;
+	globalThis.fetch = async () => {
+		calls++;
+		return new Response("not found", { status: 404 });
+	};
+	try {
+		const off = await handleBsbRequest(
+			makeContext("https://bsb.example.com/api/skipSegments/0000", {
+				BSB_EDGE_CACHE_TTL_SEC: "0",
+			}),
+		);
+		assert.equal(off.headers.get("cache-control"), "no-store");
+		await off.text();
+
+		const first = await handleBsbRequest(
+			makeContext("https://bsb.example.com/api/skipSegments/ffff"),
+		);
+		assert.equal(first.status, 404);
+		assert.equal(first.headers.get("x-bsb-cache"), "miss");
+		await first.text();
+		const second = await handleBsbRequest(
+			makeContext("https://bsb.example.com/api/skipSegments/ffff"),
+		);
+		assert.equal(second.headers.get("x-bsb-cache"), "hit");
+		assert.equal(calls, 2);
+		await second.text();
+	} finally {
+		globalThis.fetch = originalFetch;
+		delete globalThis.caches;
+	}
+});
