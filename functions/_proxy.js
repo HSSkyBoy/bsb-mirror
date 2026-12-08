@@ -7,7 +7,8 @@ const DEFAULT_UPSTREAM_TIMEOUT_MS = 5000;
 // 唯讀端點邊緣快取時間（秒）。分段資料變動不頻繁，20 分鐘換取命中率；
 // 可用 BSB_EDGE_CACHE_TTL_SEC 覆寫，設 0 停用 Cache API 快取。
 const DEFAULT_EDGE_CACHE_TTL_SEC = 1200;
-const EDGE_CACHE_NAMESPACE = "bsb-mirror";
+const EDGE_CACHE_NAMESPACE = "bsb-mirror-v1";
+const MAX_EDGE_CACHE_TTL_SEC = 3600;
 
 // 唯讀且適合短時邊緣快取的 API 路徑前綴（/api/update 為版本檢查，保持 no-store）
 const CACHEABLE_PREFIXES = [
@@ -85,7 +86,8 @@ function getEdgeCacheTtlSec(env) {
 	const raw = getRawEnv(env, "BSB_EDGE_CACHE_TTL_SEC", "");
 	if (raw) {
 		const parsed = Number(raw);
-		if (Number.isFinite(parsed) && parsed >= 0) return Math.floor(parsed);
+		if (Number.isFinite(parsed) && parsed >= 0)
+			return Math.min(Math.floor(parsed), MAX_EDGE_CACHE_TTL_SEC);
 	}
 	return DEFAULT_EDGE_CACHE_TTL_SEC;
 }
@@ -256,12 +258,13 @@ function buildClientResponse(
 	if (
 		!skipCache &&
 		cacheable &&
+		edgeCacheTtlSec > 0 &&
 		(upstreamRes.status === 200 || upstreamRes.status === 404)
 	) {
 		const sMaxAge =
 			upstreamRes.status === 200
-				? edgeCacheTtlSec || DEFAULT_EDGE_CACHE_TTL_SEC
-				: 300;
+				? edgeCacheTtlSec
+				: Math.min(300, edgeCacheTtlSec);
 		headers.set(
 			"Cache-Control",
 			`public, max-age=30, s-maxage=${sMaxAge}, stale-while-revalidate=300, stale-if-error=86400`,
@@ -388,6 +391,8 @@ export async function handleBsbRequest(context) {
 		method === "GET" &&
 		edgeCacheTtlSec > 0 &&
 		!request.headers.get("authorization") &&
+		!request.headers.get("cookie") &&
+		!/no-cache|no-store/.test(request.headers.get("cache-control") || "") &&
 		!request.headers.get("if-none-match") &&
 		!request.headers.get("if-modified-since");
 	const edgeCache = useEdgeCache ? await openEdgeCache() : null;
@@ -436,11 +441,17 @@ export async function handleBsbRequest(context) {
 					upstreamLabel: label,
 					edgeCacheTtlSec,
 				});
-				if (edgeCache && cacheKey && res.status === 200) {
+				const storable =
+					edgeCache &&
+					cacheKey &&
+					(res.status === 200 || res.status === 404) &&
+					!res.headers.get("set-cookie") &&
+					res.headers.get("vary") !== "*";
+				if (storable) {
 					const stored = response.clone();
-					const put = edgeCache
-						.put(cacheKey, stored)
-						.catch(() => {});
+					const put = edgeCache.put(cacheKey, stored).catch((err) => {
+						console.error("[bsb-mirror] edge cache put failed", String(err));
+					});
 					if (typeof context.waitUntil === "function") {
 						context.waitUntil(put);
 					}
