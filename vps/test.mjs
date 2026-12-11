@@ -8,7 +8,7 @@ import test from "node:test";
 import { handleBsbRequest, resolveUpstreams } from "../functions/_proxy.js";
 import { openMirrorDb, resolveSqliteTuning, sha256Hex } from "./db.mjs";
 import { importFromPath } from "./import-csv.mjs";
-import { createMirrorServer } from "./server.mjs";
+import { createLevelLogger, createMirrorServer, formatListenUrl } from "./server.mjs";
 import { createSyncer } from "./sync.mjs";
 
 function makeTempDir(prefix = "bsb-test-") {
@@ -1252,5 +1252,86 @@ test("SQLite tuning: low-memory defaults, config.env overrides and invalid value
 	} finally {
 		db.close();
 		removeDir(tmpDir);
+	}
+});
+
+test("LOG_LEVEL logger drops messages below the configured level", () => {
+	const seen = [];
+	const sink = {
+		error: (...a) => seen.push(["error", ...a]),
+		warn: (...a) => seen.push(["warn", ...a]),
+		info: (...a) => seen.push(["info", ...a]),
+		log: (...a) => seen.push(["log", ...a]),
+		debug: (...a) => seen.push(["debug", ...a]),
+	};
+	const errorOnly = createLevelLogger("error", sink);
+	errorOnly.info("i");
+	errorOnly.warn("w");
+	errorOnly.error("e");
+	assert.deepEqual(seen, [["error", "e"]]);
+	assert.equal(errorOnly.level, "error");
+	assert.equal(createLevelLogger("bogus", sink).level, "info");
+	assert.equal(createLevelLogger(undefined, sink).level, "info");
+	seen.length = 0;
+	createLevelLogger("silent", sink).error("x");
+	assert.deepEqual(seen, []);
+});
+
+test("Server listens dual-stack on :: by default and falls back to 0.0.0.0 without IPv6", async () => {
+	assert.equal(formatListenUrl({ address: "::", family: "IPv6", port: 9867 }), "http://[::]:9867");
+	assert.equal(formatListenUrl({ address: "0.0.0.0", family: "IPv4", port: 9867 }), "http://0.0.0.0:9867");
+
+	const tmpDir = makeTempDir("bsb-listen-");
+	const warnings = [];
+	const logger = { warn: (m) => warnings.push(m), info() {}, error() {} };
+	const mirror = createMirrorServer({ port: 0, dataDir: tmpDir, upstreamPrimary: "", logger });
+	const realListen = mirror.server.listen.bind(mirror.server);
+	const hosts = [];
+	mirror.server.listen = (port, host, cb) => {
+		hosts.push(host);
+		if (host === "::") {
+			const err = new Error("listen EAFNOSUPPORT: address family not supported");
+			err.code = "EAFNOSUPPORT";
+			process.nextTick(() => mirror.server.emit("error", err));
+			return mirror.server;
+		}
+		return realListen(port, host, cb);
+	};
+	try {
+		const addr = await mirror.start();
+		assert.deepEqual(hosts, ["::", "0.0.0.0"]);
+		assert.equal(addr.address, "0.0.0.0");
+		assert.match(warnings.join("\n"), /falling back to 0\.0\.0\.0/);
+		const res = await fetch(`http://127.0.0.1:${addr.port}/api/ready`);
+		assert.equal(res.status, 200);
+	} finally {
+		await mirror.close();
+		removeDir(tmpDir);
+	}
+
+	// Unmocked default bind: works whether or not this host has IPv6.
+	const tmpDir3 = makeTempDir("bsb-listen-");
+	const plain = createMirrorServer({ port: 0, dataDir: tmpDir3, upstreamPrimary: "", logger });
+	try {
+		const addr = await plain.start();
+		assert.ok(["::", "0.0.0.0"].includes(addr.address));
+		const res = await fetch(`http://127.0.0.1:${addr.port}/api/ready`);
+		assert.equal(res.status, 200);
+	} finally {
+		await plain.close();
+		removeDir(tmpDir3);
+	}
+
+	// A port conflict is a real error and must not be hidden by the fallback.
+	const tmpDir2 = makeTempDir("bsb-listen-");
+	const blocker = http.createServer();
+	await new Promise((resolve) => blocker.listen(0, "0.0.0.0", resolve));
+	const busy = createMirrorServer({ port: blocker.address().port, dataDir: tmpDir2, upstreamPrimary: "", logger });
+	try {
+		await assert.rejects(busy.start(), { code: "EADDRINUSE" });
+	} finally {
+		busy.db.close();
+		await new Promise((resolve) => blocker.close(resolve));
+		removeDir(tmpDir2);
 	}
 });

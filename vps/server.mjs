@@ -114,6 +114,38 @@ function generateSegmentUuid() {
 	return `${crypto.randomBytes(32).toString("hex")}0`;
 }
 
+const LOG_LEVELS = { silent: 0, error: 1, warn: 2, info: 3, debug: 4 };
+
+/**
+ * console-backed logger filtered by LOG_LEVEL (error|warn|info|debug|silent, default info).
+ * The installer writes LOG_LEVEL=error so long-running services do not fill small disks.
+ */
+export function createLevelLogger(level = process.env.LOG_LEVEL, sink = console) {
+	const name = String(level || "info").trim().toLowerCase();
+	const threshold = LOG_LEVELS[name] ?? LOG_LEVELS.info;
+	const at = (lvl, fn) => (threshold >= LOG_LEVELS[lvl] ? (...args) => fn.apply(sink, args) : () => {});
+	return {
+		level: Object.keys(LOG_LEVELS).find((key) => LOG_LEVELS[key] === threshold),
+		error: at("error", sink.error),
+		warn: at("warn", sink.warn),
+		info: at("info", sink.info || sink.log),
+		debug: at("debug", sink.debug || sink.log),
+	};
+}
+
+/** Wildcard IPv6 binds fall back to IPv4 when the host has IPv6 disabled. */
+const IPV6_UNAVAILABLE_CODES = new Set(["EAFNOSUPPORT", "EADDRNOTAVAIL", "EINVAL", "EPROTONOSUPPORT"]);
+
+export function isIpv6UnavailableError(err) {
+	return Boolean(err && IPV6_UNAVAILABLE_CODES.has(err.code));
+}
+
+export function formatListenUrl(addr) {
+	if (!addr || typeof addr === "string") return String(addr);
+	const host = addr.family === "IPv6" || String(addr.address).includes(":") ? `[${addr.address}]` : addr.address;
+	return `http://${host}:${addr.port}`;
+}
+
 export function createMirrorServer(options = {}) {
 	const dataDir = path.resolve(options.dataDir || process.env.DATA_DIR || "./data");
 	const dbPath = path.resolve(
@@ -121,8 +153,9 @@ export function createMirrorServer(options = {}) {
 			process.env.DB_PATH ||
 			path.join(dataDir, "bsb-mirror.sqlite"),
 	);
-	const host = options.host ?? process.env.HOST ?? "0.0.0.0";
-	const port = Number(options.port ?? process.env.PORT ?? 9876);
+	// "::" accepts IPv6 and (dual-stack) IPv4 clients; start() falls back to 0.0.0.0 without IPv6.
+	const host = String(options.host ?? process.env.HOST ?? "").trim() || "::";
+	const port = Number(options.port ?? process.env.PORT ?? 9867);
 	const upstreamPrimary = String(
 		options.upstreamPrimary ?? process.env.UPSTREAM_PRIMARY ?? "",
 	)
@@ -152,7 +185,7 @@ export function createMirrorServer(options = {}) {
 	const validSyncModes = new Set(["on-demand", "off", "dump", "once"]);
 	const probeIntervalMs = Number(options.probeIntervalMs ?? 60_000);
 	const fetchImpl = options.fetchImpl || globalThis.fetch;
-	const logger = options.logger || console;
+	const logger = options.logger || createLevelLogger(process.env.LOG_LEVEL);
 
 	let syncMode;
 	if (!rawSyncMode) {
@@ -1374,13 +1407,21 @@ export function createMirrorServer(options = {}) {
 	}
 
 	async function start() {
-		await new Promise((resolve, reject) => {
-			server.once("error", reject);
-			server.listen(port, host, () => {
-				server.off("error", reject);
-				resolve();
+		const listenOn = (bindHost) =>
+			new Promise((resolve, reject) => {
+				server.once("error", reject);
+				server.listen(port, bindHost, () => {
+					server.off("error", reject);
+					resolve();
+				});
 			});
-		});
+		try {
+			await listenOn(host);
+		} catch (err) {
+			if (host !== "::" || !isIpv6UnavailableError(err)) throw err;
+			logger.warn?.(`[bsb-mirror] IPv6 is unavailable (${err.code}); falling back to 0.0.0.0`);
+			await listenOn("0.0.0.0");
+		}
 		if (
 			syncEnabled &&
 			((syncMode === "dump" && syncDumpUrl) ||
@@ -1435,17 +1476,16 @@ const isCliEntry =
 	import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 
 if (isCliEntry) {
-	const instance = createMirrorServer();
+	const cliLogger = createLevelLogger(process.env.LOG_LEVEL);
+	const instance = createMirrorServer({ logger: cliLogger });
 	const addr = await instance.start();
-	console.log(
-		`[bsb-mirror] Listening on http://${addr.address}:${addr.port} (db=${instance.db.dbPath})`,
-	);
+	cliLogger.info(`[bsb-mirror] Listening on ${formatListenUrl(addr)} (db=${instance.db.dbPath})`);
 
 	let shuttingDown = false;
 	const shutdown = async (signal) => {
 		if (shuttingDown) return;
 		shuttingDown = true;
-		console.log(`[bsb-mirror] Received ${signal}, shutting down...`);
+		cliLogger.info(`[bsb-mirror] Received ${signal}, shutting down...`);
 		await instance.close();
 		process.exit(0);
 	};

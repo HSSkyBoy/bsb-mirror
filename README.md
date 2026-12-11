@@ -59,11 +59,11 @@ curl -fsSL https://raw.githubusercontent.com/HSSkyBoy/bsb-mirror/main/vps/instal
 ```bash
 # 純本地離線模式
 curl -fsSL https://raw.githubusercontent.com/HSSkyBoy/bsb-mirror/main/vps/install.sh \
-  | NON_INTERACTIVE=1 PORT=9876 bash
+  | NON_INTERACTIVE=1 PORT=9867 bash
 
 # 對接自行指定的上游
 curl -fsSL https://raw.githubusercontent.com/HSSkyBoy/bsb-mirror/main/vps/install.sh \
-  | UPSTREAM_PRIMARY="https://your-upstream.example.com" PORT=9876 bash
+  | UPSTREAM_PRIMARY="https://your-upstream.example.com" PORT=9867 bash
 ```
 
 ### 2. 管理指令（`bsb-mirrorctl`）
@@ -84,7 +84,7 @@ bsb-mirrorctl uninstall                # 移除服務（保留 /opt/bsb-mirror/d
 
 ```caddyfile
 your-vps-domain.example.com {
-    reverse_proxy 127.0.0.1:9876
+    reverse_proxy 127.0.0.1:9867
 }
 ```
 
@@ -103,7 +103,7 @@ server {
     ssl_certificate_key /path/to/privkey.pem;
 
     location / {
-        proxy_pass http://127.0.0.1:9876;
+        proxy_pass http://127.0.0.1:9867;
         proxy_http_version 1.1;
         proxy_set_header Connection "";
         proxy_set_header Host $host;
@@ -121,8 +121,9 @@ server {
 | 變數 | 預設值 | 說明 |
 | --- | --- | --- |
 | `INSTALL_DIR` | `/opt/bsb-mirror` | 安裝目錄 |
-| `HOST` | `0.0.0.0` | 監聽位址 |
-| `PORT` | `9876` | HTTP 監聽埠 |
+| `HOST` | `::`（直接執行）／`0.0.0.0`（安裝腳本） | 監聽位址；`::` 同時接受 IPv6 與 IPv4，主機停用 IPv6 時自動退回 `0.0.0.0` |
+| `PORT` | `9867` | HTTP 監聽埠（舊安裝的 `config.env` 保留原本的埠） |
+| `LOG_LEVEL` | `info` | `error`、`warn`、`info`、`debug` 或 `silent` |
 | `UPSTREAM_PRIMARY` | `""` | 上游位址；留空則純本地運行 |
 | `NON_INTERACTIVE` | `0` | 設為 `1` 跳過互動詢問，直接讀環境變數 |
 | `UPSTREAM_TIMEOUT_MS` | `5000` | 請求上游逾時（毫秒） |
