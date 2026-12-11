@@ -19,20 +19,47 @@ export function normalizeStrongEtag(etag) {
 	return trimmed.replace(/^W\//i, "");
 }
 
-export function openMirrorDb(dbPath) {
+function intSetting(raw, defaultValue, min, max) {
+	if (raw === undefined || raw === null || String(raw).trim() === "") return defaultValue;
+	const value = Number(raw);
+	if (!Number.isInteger(value)) return defaultValue;
+	return Math.min(max, Math.max(min, value));
+}
+
+const SYNCHRONOUS_MODES = new Set(["OFF", "NORMAL", "FULL", "EXTRA"]);
+
+/**
+ * SQLite tuning for small VPS / LXC hosts. Every value can be overridden in config.env;
+ * invalid values fall back to the defaults instead of failing startup.
+ */
+export function resolveSqliteTuning(env = process.env) {
+	const synchronous = String(env.SQLITE_SYNCHRONOUS || "NORMAL").trim().toUpperCase();
+	return {
+		// Page cache cap in KiB (8 MiB by default) so a busy mirror cannot eat a 256 MB host.
+		cacheSizeKb: intSetting(env.SQLITE_CACHE_SIZE_KB, 8000, 512, 262144),
+		synchronous: SYNCHRONOUS_MODES.has(synchronous) ? synchronous : "NORMAL",
+		// Pages between automatic checkpoints; keeps the -wal file small on tiny disks.
+		walAutocheckpoint: intSetting(env.SQLITE_WAL_AUTOCHECKPOINT, 500, 100, 100000),
+		busyTimeoutMs: intSetting(env.SQLITE_BUSY_TIMEOUT_MS, 5000, 0, 60000),
+	};
+}
+
+export function openMirrorDb(dbPath, options = {}) {
 	const resolvedPath = path.resolve(dbPath);
 	const dir = path.dirname(resolvedPath);
 	fs.mkdirSync(dir, { recursive: true });
 
+	const tuning = { ...resolveSqliteTuning(options.env), ...(options.tuning || {}) };
 	const sqlite = new DatabaseSync(resolvedPath);
+	// WAL stays fixed: the sync/import CLIs write while the API keeps reading.
 	sqlite.exec(`
 		PRAGMA journal_mode = WAL;
-		PRAGMA synchronous = NORMAL;
-		PRAGMA cache_size = -8000;
+		PRAGMA synchronous = ${tuning.synchronous};
+		PRAGMA cache_size = -${tuning.cacheSizeKb};
 		PRAGMA temp_store = FILE;
 		PRAGMA mmap_size = 0;
-		PRAGMA wal_autocheckpoint = 500;
-		PRAGMA busy_timeout = 5000;
+		PRAGMA wal_autocheckpoint = ${tuning.walAutocheckpoint};
+		PRAGMA busy_timeout = ${tuning.busyTimeoutMs};
 
 		CREATE TABLE IF NOT EXISTS prefix_snapshots (
 			endpoint TEXT NOT NULL,
@@ -578,6 +605,7 @@ export function openMirrorDb(dbPath) {
 	return {
 		dbPath: resolvedPath,
 		dbDir: dir,
+		tuning,
 		getPrefixSnapshot,
 		putPrefixSnapshot,
 		putPrefixSnapshotsBatch,

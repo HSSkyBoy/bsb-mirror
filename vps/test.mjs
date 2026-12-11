@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { handleBsbRequest, resolveUpstreams } from "../functions/_proxy.js";
-import { openMirrorDb, sha256Hex } from "./db.mjs";
+import { openMirrorDb, resolveSqliteTuning, sha256Hex } from "./db.mjs";
 import { importFromPath } from "./import-csv.mjs";
 import { createMirrorServer } from "./server.mjs";
 import { createSyncer } from "./sync.mjs";
@@ -1215,4 +1215,42 @@ test("Syncer CLI: refuses implicit 65,536-prefix crawl without --full-crawl or e
 	);
 	assert.notEqual(res.status, 0);
 	assert.match(res.stderr, /Refusing to scan all 65,536 prefixes/);
+});
+
+test("SQLite tuning: low-memory defaults, config.env overrides and invalid values", () => {
+	assert.deepEqual(resolveSqliteTuning({}), {
+		cacheSizeKb: 8000,
+		synchronous: "NORMAL",
+		walAutocheckpoint: 500,
+		busyTimeoutMs: 5000,
+	});
+	assert.deepEqual(
+		resolveSqliteTuning({
+			SQLITE_CACHE_SIZE_KB: "4000",
+			SQLITE_SYNCHRONOUS: "full",
+			SQLITE_WAL_AUTOCHECKPOINT: "1000",
+			SQLITE_BUSY_TIMEOUT_MS: "2000",
+		}),
+		{ cacheSizeKb: 4000, synchronous: "FULL", walAutocheckpoint: 1000, busyTimeoutMs: 2000 },
+	);
+	// Invalid or injected values never reach the PRAGMA statements.
+	const bad = resolveSqliteTuning({
+		SQLITE_CACHE_SIZE_KB: "8000; DROP TABLE x",
+		SQLITE_SYNCHRONOUS: "NORMAL; PRAGMA x",
+		SQLITE_WAL_AUTOCHECKPOINT: "1",
+		SQLITE_BUSY_TIMEOUT_MS: "abc",
+	});
+	assert.deepEqual(bad, { cacheSizeKb: 8000, synchronous: "NORMAL", walAutocheckpoint: 100, busyTimeoutMs: 5000 });
+
+	const tmpDir = makeTempDir("bsb-pragma-");
+	const db = openMirrorDb(path.join(tmpDir, "pragma.sqlite"), {
+		env: { SQLITE_CACHE_SIZE_KB: "4000", SQLITE_WAL_AUTOCHECKPOINT: "1000" },
+	});
+	try {
+		assert.equal(db.tuning.cacheSizeKb, 4000);
+		assert.equal(db.tuning.walAutocheckpoint, 1000);
+	} finally {
+		db.close();
+		removeDir(tmpDir);
+	}
 });

@@ -140,6 +140,10 @@ server {
 | `SYNC_INTERVAL_HOURS` | `24` | `dump` 模式每輪條件檢查間隔（小時） |
 | `SYNC_SUPPLEMENTARY` | `false` | `once` / 手動同步是否包含 `videoLabels`、`lockCategories`、`portVideo` |
 | `MIN_FREE_DISK_MB` | `512` | 可用磁碟低於此值（MiB）時暫停同步 |
+| `SQLITE_CACHE_SIZE_KB` | `8000` | SQLite 頁面快取上限（KiB），避免查詢量上升時吃光記憶體 |
+| `SQLITE_SYNCHRONOUS` | `NORMAL` | `NORMAL`（WAL 下兼顧安全並減少 fsync）、`FULL`、`EXTRA` 或 `OFF` |
+| `SQLITE_WAL_AUTOCHECKPOINT` | `500` | 每累積多少頁就把 `-wal` 合併回主庫（約 2 MiB），避免臨時檔撐爆小硬碟 |
+| `SQLITE_BUSY_TIMEOUT_MS` | `5000` | 同步／匯入寫入時，API 查詢等待鎖的毫秒數 |
 | `NODE_VERSION` | `22.14.0` | 系統無 Node 22+ 時下載的可攜版本 |
 | `NODE_MIRROR` | `https://nodejs.org/dist` | Node.js `.tar.gz` 下載源 |
 
