@@ -44,33 +44,41 @@ Client / BiliFlashDrop
 
 ## 部署 VPS 節點（Linux `x64` / `arm64`）
 
-在 Debian 12 或常見 Linux 環境執行安裝腳本即可。腳本會檢查系統是否有 Node.js 22.5+，沒有的話會自動下載可攜版到 `/opt/bsb-mirror/runtime`；同時相容 `systemd` 與無 init 的精簡容器（改用內建看門狗腳本與 5 MiB 日誌輪替）。
+安裝腳本是純 POSIX `sh`，Debian / Ubuntu（dash）、Alpine（busybox ash）與 bash 都能直接執行，不需要 git 或 npm：
+
+* **Node.js**：已有 Node.js 22.5+ 就直接使用；Alpine 以 `apk add --no-cache nodejs curl ca-certificates` 安裝（官方可攜版只支援 glibc）；其他系統自動下載可攜版到 `/opt/bsb-mirror/runtime`。是否需要 `--experimental-sqlite` 會在每次安裝／更新時重新偵測。
+* **程式檔**：從本地 `vps/` 複製，或下載一份 GitHub tarball 只取出 `vps/`（失敗時退回逐檔下載）。
+* **服務管理**：依序偵測 `systemd` → `OpenRC`（產生 `/etc/init.d/bsb-mirror`，交給 `supervise-daemon` 託管並自動重啟）→ 無 init 的容器改用內建看門狗腳本。三種模式都用同一組 `bsb-mirrorctl` 指令。
+* **記憶體**：讀取 `MemTotal`（有 cgroup 上限時取較小值）自動設定 `NODE_OPTIONS`：小於 512 MiB 為 `--max-old-space-size=96`、512～1024 MiB 為 `192`、更大為 `384`；systemd 另設 `MemoryMax`。升級時若 `NODE_OPTIONS` 是自訂值會保留不動。
+* **日誌**：預設 `LOG_LEVEL=error`，只保留錯誤（標準輸出丟棄）；OpenRC／看門狗日誌超過 5 MiB 會輪替，systemd 交給 journald 並限流。
 
 ### 1. 安裝
 
 互動安裝（問到上游網址時直接按 Enter 留空，就會以純本地離線模式安裝）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/HSSkyBoy/bsb-mirror/main/vps/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/HSSkyBoy/bsb-mirror/main/vps/install.sh | sh
 ```
+
+Alpine 精簡系統若沒有 `curl`，可改用內建的 `wget -qO- ... | sh`。
 
 若要直接帶參數非互動安裝：
 
 ```bash
 # 純本地離線模式
 curl -fsSL https://raw.githubusercontent.com/HSSkyBoy/bsb-mirror/main/vps/install.sh \
-  | NON_INTERACTIVE=1 PORT=9876 bash
+  | NON_INTERACTIVE=1 PORT=9867 sh
 
 # 對接自行指定的上游
 curl -fsSL https://raw.githubusercontent.com/HSSkyBoy/bsb-mirror/main/vps/install.sh \
-  | UPSTREAM_PRIMARY="https://your-upstream.example.com" PORT=9876 bash
+  | UPSTREAM_PRIMARY="https://your-upstream.example.com" PORT=9867 sh
 ```
 
 ### 2. 管理指令（`bsb-mirrorctl`）
 
 ```bash
-bsb-mirrorctl status                   # 運行狀態、RSS 記憶體、DB 大小與 /mirror 統計
-bsb-mirrorctl logs                     # 即時查看日誌
+bsb-mirrorctl status                   # Init 類型、運行狀態、RSS 記憶體、DB 大小與 /mirror 統計
+bsb-mirrorctl logs                     # 即時查看日誌（systemd 走 journalctl，其餘為 logs/bsb-mirror.log）
 bsb-mirrorctl start | stop | restart   # 啟停服務
 bsb-mirrorctl sync                     # 手動執行單檔 dump 同步，或明確指定 --start/--end / --full-crawl
 bsb-mirrorctl import /path/db.zip      # 串流匯入 database.zip 或含 sponsorTimes.csv 的目錄
@@ -84,7 +92,7 @@ bsb-mirrorctl uninstall                # 移除服務（保留 /opt/bsb-mirror/d
 
 ```caddyfile
 your-vps-domain.example.com {
-    reverse_proxy 127.0.0.1:9876
+    reverse_proxy 127.0.0.1:9867
 }
 ```
 
@@ -103,7 +111,7 @@ server {
     ssl_certificate_key /path/to/privkey.pem;
 
     location / {
-        proxy_pass http://127.0.0.1:9876;
+        proxy_pass http://127.0.0.1:9867;
         proxy_http_version 1.1;
         proxy_set_header Connection "";
         proxy_set_header Host $host;
@@ -121,8 +129,10 @@ server {
 | 變數 | 預設值 | 說明 |
 | --- | --- | --- |
 | `INSTALL_DIR` | `/opt/bsb-mirror` | 安裝目錄 |
-| `HOST` | `0.0.0.0` | 監聽位址 |
-| `PORT` | `9876` | HTTP 監聽埠 |
+| `HOST` | `::` | 監聽位址；`::` 同時接受 IPv6 與 IPv4，主機停用 IPv6 時自動退回 `0.0.0.0`。舊安裝保留原值 |
+| `PORT` | `9867` | HTTP 監聽埠（舊安裝的 `config.env` 保留原本的埠） |
+| `LOG_LEVEL` | `error`（安裝腳本）／`info`（直接執行） | `error`、`warn`、`info`、`debug` 或 `silent` |
+| `NODE_OPTIONS` | 依記憶體自動設定 | 見上方「記憶體」說明 |
 | `UPSTREAM_PRIMARY` | `""` | 上游位址；留空則純本地運行 |
 | `NON_INTERACTIVE` | `0` | 設為 `1` 跳過互動詢問，直接讀環境變數 |
 | `UPSTREAM_TIMEOUT_MS` | `5000` | 請求上游逾時（毫秒） |
@@ -140,7 +150,11 @@ server {
 | `SYNC_INTERVAL_HOURS` | `24` | `dump` 模式每輪條件檢查間隔（小時） |
 | `SYNC_SUPPLEMENTARY` | `false` | `once` / 手動同步是否包含 `videoLabels`、`lockCategories`、`portVideo` |
 | `MIN_FREE_DISK_MB` | `512` | 可用磁碟低於此值（MiB）時暫停同步 |
-| `NODE_VERSION` | `22.14.0` | 系統無 Node 22+ 時下載的可攜版本 |
+| `SQLITE_CACHE_SIZE_KB` | `8000` | SQLite 頁面快取上限（KiB），避免查詢量上升時吃光記憶體 |
+| `SQLITE_SYNCHRONOUS` | `NORMAL` | `NORMAL`（WAL 下兼顧安全並減少 fsync）、`FULL`、`EXTRA` 或 `OFF` |
+| `SQLITE_WAL_AUTOCHECKPOINT` | `500` | 每累積多少頁就把 `-wal` 合併回主庫（約 2 MiB），避免臨時檔撐爆小硬碟 |
+| `SQLITE_BUSY_TIMEOUT_MS` | `5000` | 同步／匯入寫入時，API 查詢等待鎖的毫秒數 |
+| `NODE_VERSION` | `22.14.0` | 非 Alpine 系統且無 Node 22.5+ 時下載的可攜版本 |
 | `NODE_MIRROR` | `https://nodejs.org/dist` | Node.js `.tar.gz` 下載源 |
 
 </details>
@@ -214,7 +228,7 @@ bsb-mirror/
     ├── sync.mjs               # 斷點續傳全庫同步（強 ETag 304、限速、磁碟保護）
     ├── import-csv.mjs         # 串流匯入 sponsorTimes.csv / lockCategories.csv / .zip
     ├── server.mjs             # HTTP 服務、斷路器、SWR 與離線寫入
-    ├── install.sh             # Linux 一鍵安裝腳本
+    ├── install.sh             # Linux 一鍵安裝腳本（POSIX sh：systemd / OpenRC / 看門狗）
     └── test.mjs               # 單元與整合測試
 ```
 
