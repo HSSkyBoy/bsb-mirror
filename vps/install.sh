@@ -1,12 +1,12 @@
 #!/bin/sh
-# BSB standalone VPS mirror installer.
-# POSIX sh: runs on dash (Debian/Ubuntu), busybox ash (Alpine) and bash alike.
+# BSB standalone VPS mirror installer (Go static binary).
+# POSIX sh: runs on dash (Debian/Ubuntu), busybox ash (Alpine), and bash alike.
 #   curl -fsSL https://raw.githubusercontent.com/HSSkyBoy/bsb-mirror/main/vps/install.sh | sh
 set -eu
 
 INSTALL_DIR="${INSTALL_DIR:-/opt/bsb-mirror}"
 PORT="${PORT:-9867}"
-# "::" serves IPv6 and IPv4 (dual-stack); server.mjs falls back to 0.0.0.0 without IPv6.
+# "::" serves IPv6 and IPv4 (dual-stack); bsb-mirror falls back to 0.0.0.0 without IPv6.
 HOST="${HOST:-::}"
 UPSTREAM_PRIMARY="${UPSTREAM_PRIMARY:-}"
 NON_INTERACTIVE="${NON_INTERACTIVE:-0}"
@@ -18,26 +18,26 @@ SYNC_INTERVAL_HOURS="${SYNC_INTERVAL_HOURS:-24}"
 SYNC_SUPPLEMENTARY="${SYNC_SUPPLEMENTARY:-false}"
 SURVIVAL_WRITES="${SURVIVAL_WRITES:-true}"
 LOG_LEVEL="${LOG_LEVEL:-error}"
-NODE_VERSION="${NODE_VERSION:-22.14.0}"
-NODE_MIRROR="${NODE_MIRROR:-https://nodejs.org/dist}"
+BSB_VERSION="${BSB_VERSION:-latest}"
+REPO_BASE="${REPO_BASE:-https://github.com/HSSkyBoy/bsb-mirror}"
 REPO_RAW_BASE="${REPO_RAW_BASE:-https://raw.githubusercontent.com/HSSkyBoy/bsb-mirror/main}"
-REPO_TARBALL_URL="${REPO_TARBALL_URL:-https://codeload.github.com/HSSkyBoy/bsb-mirror/tar.gz/refs/heads/main}"
+GITHUB_MIRROR="${GITHUB_MIRROR:-}"
+BSB_BINARY="${BSB_BINARY:-}"
+BSB_BINARY_URL="${BSB_BINARY_URL:-}"
 FORCE="${FORCE:-0}"
 
 APP_DIR="${INSTALL_DIR}/app"
+APP_BIN="${APP_DIR}/bsb-mirror"
 DATA_DIR="${INSTALL_DIR}/data"
 LOG_DIR="${INSTALL_DIR}/logs"
-RUNTIME_DIR="${INSTALL_DIR}/runtime"
 CONFIG_FILE="${INSTALL_DIR}/config.env"
 CTL_BIN="${INSTALL_DIR}/bsb-mirrorctl"
 SUPERVISOR_BIN="${INSTALL_DIR}/supervisor.sh"
 RUN_BIN="${INSTALL_DIR}/run.sh"
 SERVICE_NAME="bsb-mirror"
-APP_FILES="db.mjs sync.mjs import-csv.mjs server.mjs"
 
-NODE_BIN=""
-NODE_SQLITE_FLAG=""
-NODE_OPTIONS_AUTO=""
+ARCH=""
+GOMEMLIMIT_AUTO=""
 MEMORY_MAX_MB=""
 MEM_LIMIT_MB=""
 INIT_SYSTEM="watchdog"
@@ -59,21 +59,23 @@ is_root() {
 	[ "$(id -u)" -eq 0 ]
 }
 
+apply_github_mirror() {
+	_url="$1"
+	if [ -n "${GITHUB_MIRROR}" ]; then
+		_m="${GITHUB_MIRROR%/}"
+		printf '%s/%s' "${_m}" "${_url}"
+		return 0
+	fi
+	printf '%s' "${_url}"
+}
+
 download_file() {
 	if command -v curl >/dev/null 2>&1; then
 		curl -fsSL "$1" -o "$2"
 	elif command -v wget >/dev/null 2>&1; then
 		wget -qO "$2" "$1"
-	elif [ -n "${NODE_BIN}" ]; then
-		"${NODE_BIN}" -e "
-			import('node:fs').then(async fs => {
-				const res = await fetch(process.argv[1]);
-				if (!res.ok) throw new Error('HTTP ' + res.status);
-				fs.writeFileSync(process.argv[2], Buffer.from(await res.arrayBuffer()));
-			}).catch(e => { console.error(e); process.exit(1); });
-		" "$1" "$2"
 	else
-		die "Neither curl, wget, nor node is available to download $1"
+		die "Neither curl nor wget is available to download $1"
 	fi
 }
 
@@ -82,23 +84,37 @@ http_get_text() {
 		curl -fsSL -m 3 "$1"
 	elif command -v wget >/dev/null 2>&1; then
 		wget -qO- -T 3 "$1"
+	elif command -v python3 >/dev/null 2>&1; then
+		python3 -c 'import sys, urllib.request; print(urllib.request.urlopen(sys.argv[1], timeout=3).read().decode("utf-8", "replace"), end="")' "$1" 2>/dev/null
 	else
-		"${NODE_BIN}" -e "
-			fetch(process.argv[1], { signal: AbortSignal.timeout(3000) })
-				.then(async r => { if (!r.ok) process.exit(1); process.stdout.write(await r.text()); })
-				.catch(() => process.exit(1));
-		" "$1"
+		return 1
 	fi
 }
 
-# ---------------------------------------------------------------- init system
+verify_sha256() {
+	_file="$1"
+	_expected="$2"
+	if command -v sha256sum >/dev/null 2>&1; then
+		_actual="$(sha256sum "${_file}" | awk '{print $1}')"
+	elif command -v shasum >/dev/null 2>&1; then
+		_actual="$(shasum -a 256 "${_file}" | awk '{print $1}')"
+	elif command -v openssl >/dev/null 2>&1; then
+		_actual="$(openssl dgst -sha256 "${_file}" | awk '{print $NF}')"
+	else
+		warn "No sha256 tool (sha256sum/shasum/openssl) found; skipping checksum verification."
+		return 0
+	fi
+	[ "${_actual}" = "${_expected}" ] ||
+		die "SHA-256 checksum mismatch for ${_file} (expected ${_expected}, got ${_actual})"
+}
+
+# ---------------------------------------------------------------- init & arch
 
 has_systemd() {
 	[ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1
 }
 
 has_openrc() {
-	# OpenRC must actually be booted (LXC / VM), not just installed in a container image.
 	command -v openrc-run >/dev/null 2>&1 &&
 		command -v rc-service >/dev/null 2>&1 &&
 		command -v supervise-daemon >/dev/null 2>&1 &&
@@ -115,9 +131,16 @@ detect_init_system() {
 	fi
 }
 
+detect_arch() {
+	case "$(uname -m)" in
+		x86_64 | amd64) ARCH="amd64" ;;
+		aarch64 | arm64) ARCH="arm64" ;;
+		*) die "Unsupported CPU architecture: $(uname -m)" ;;
+	esac
+}
+
 # ---------------------------------------------------------------- memory
 
-# Effective memory limit in MiB: MemTotal, capped by a cgroup limit when one is set.
 detect_memory_limit_mb() {
 	_mem=""
 	if [ -r /proc/meminfo ]; then
@@ -139,22 +162,25 @@ detect_memory_limit_mb() {
 	MEM_LIMIT_MB="${_mem}"
 }
 
-# V8 heap cap by memory tier, so the default GC threshold cannot trigger the host OOM killer.
-compute_node_options() {
-	_heap=384
+compute_go_memory_limits() {
+	GOMEMLIMIT_AUTO="384MiB"
+	MEMORY_MAX_MB="512"
 	if [ -n "${MEM_LIMIT_MB}" ]; then
-		if [ "${MEM_LIMIT_MB}" -lt 512 ]; then
-			_heap=96
+		if [ "${MEM_LIMIT_MB}" -lt 256 ]; then
+			GOMEMLIMIT_AUTO="64MiB"
+			MEMORY_MAX_MB="128"
+		elif [ "${MEM_LIMIT_MB}" -lt 512 ]; then
+			GOMEMLIMIT_AUTO="96MiB"
+			MEMORY_MAX_MB="192"
 		elif [ "${MEM_LIMIT_MB}" -le 1024 ]; then
-			_heap=192
+			GOMEMLIMIT_AUTO="192MiB"
+			MEMORY_MAX_MB="320"
 		fi
 	fi
-	NODE_OPTIONS_AUTO="--max-old-space-size=${_heap}"
-	# Heap + native memory (V8, SQLite page cache, buffers) for the systemd MemoryMax guard.
-	MEMORY_MAX_MB=$((_heap + 192))
 }
 
 check_system() {
+	detect_arch
 	_os_name="unknown"
 	if [ -f /etc/os-release ]; then
 		_os_name="$(. /etc/os-release && printf '%s' "${PRETTY_NAME:-${ID:-unknown}}")"
@@ -168,165 +194,62 @@ check_system() {
 	_disk_free="$(df -Pk "${INSTALL_DIR}" | awk 'NR==2 {print int($4/1024)}')"
 	detect_init_system
 	detect_memory_limit_mb
-	compute_node_options
+	compute_go_memory_limits
 
 	log "System Diagnostics:"
-	log "  OS:        ${_os_name} ($(uname -m))"
-	log "  Memory:    ${_mem_avail} MiB available / ${MEM_LIMIT_MB:-unknown} MiB limit"
-	log "  Disk Free: ${_disk_free} MiB at ${INSTALL_DIR}"
-	log "  Init:      ${INIT_SYSTEM}"
-	log "  Node heap: ${NODE_OPTIONS_AUTO}"
+	log "  OS:         ${_os_name} ($(uname -m), linux-${ARCH})"
+	log "  Memory:     ${_mem_avail} MiB available / ${MEM_LIMIT_MB:-unknown} MiB limit"
+	log "  Disk Free:  ${_disk_free} MiB at ${INSTALL_DIR}"
+	log "  Init:       ${INIT_SYSTEM}"
+	log "  GOMEMLIMIT: ${GOMEMLIMIT_AUTO} (systemd MemoryMax=${MEMORY_MAX_MB}M)"
 
-	if [ "${_disk_free}" -lt 256 ] && [ "${FORCE}" != "1" ]; then
-		die "Free disk space (${_disk_free} MiB) is below 256 MiB. Set FORCE=1 to override."
-	elif [ "${_disk_free}" -lt 1024 ]; then
+	if [ "${_disk_free}" -lt 64 ] && [ "${FORCE}" != "1" ]; then
+		die "Free disk space (${_disk_free} MiB) is below 64 MiB. Set FORCE=1 to override."
+	elif [ "${_disk_free}" -lt 512 ]; then
 		warn "Free disk space is tight (${_disk_free} MiB); MIN_FREE_DISK_MB=512 guard will pause sync before filling disk."
 	fi
 }
 
-# ---------------------------------------------------------------- node
+# ---------------------------------------------------------------- binary install
 
-# Sets NODE_SQLITE_FLAG to "" (built in) or --experimental-sqlite (older Node 22).
-test_node_sqlite() {
-	if "$1" --no-warnings -e "import('node:sqlite').then(() => process.exit(0)).catch(() => process.exit(1))" >/dev/null 2>&1; then
-		NODE_SQLITE_FLAG=""
-		return 0
-	fi
-	if "$1" --experimental-sqlite --no-warnings -e "import('node:sqlite').then(() => process.exit(0)).catch(() => process.exit(1))" >/dev/null 2>&1; then
-		NODE_SQLITE_FLAG="--experimental-sqlite"
-		return 0
-	fi
-	return 1
-}
-
-is_musl() {
-	[ -f /etc/alpine-release ] && return 0
-	ls /lib/ld-musl-* >/dev/null 2>&1 && return 0
-	ldd --version 2>&1 | grep -qi musl
-}
-
-# Alpine: distro Node.js from apk (official portable builds are glibc-only).
-install_node_apk() {
-	is_root || die "Installing Node.js with apk needs root (or preinstall nodejs >= 22.5)."
-	log "Installing Node.js from apk (nodejs curl ca-certificates)..."
-	apk add --no-cache nodejs curl ca-certificates >/dev/null ||
-		die "apk add nodejs failed"
-	if test_node_sqlite "$(command -v node)"; then
-		return 0
-	fi
-	warn "apk nodejs ($(node -v)) has no node:sqlite; trying nodejs-current..."
-	apk del --no-cache nodejs >/dev/null 2>&1 || true
-	if apk add --no-cache nodejs-current >/dev/null 2>&1 && test_node_sqlite "$(command -v node)"; then
-		return 0
-	fi
-	die "This Alpine release has no Node.js with node:sqlite (needs >= 22.5). Use Alpine 3.21 or newer."
-}
-
-ensure_node() {
-	if command -v node >/dev/null 2>&1; then
-		_sys_node="$(command -v node)"
-		if test_node_sqlite "${_sys_node}"; then
-			NODE_BIN="${_sys_node}"
-			log "Using existing Node.js ($("${NODE_BIN}" -v)) with node:sqlite ${NODE_SQLITE_FLAG:-built-in}"
-			return 0
-		fi
-		warn "Existing Node.js ($("${_sys_node}" -v)) does not support node:sqlite."
-	fi
-
-	if [ -x "${RUNTIME_DIR}/node/bin/node" ] && test_node_sqlite "${RUNTIME_DIR}/node/bin/node"; then
-		NODE_BIN="${RUNTIME_DIR}/node/bin/node"
-		log "Using portable Node.js ($("${NODE_BIN}" -v)) in ${RUNTIME_DIR}/node"
-		return 0
-	fi
-
-	if command -v apk >/dev/null 2>&1; then
-		install_node_apk
-		NODE_BIN="$(command -v node)"
-		log "Using apk Node.js ($("${NODE_BIN}" -v)) with node:sqlite ${NODE_SQLITE_FLAG:-built-in}"
-		return 0
-	fi
-	if is_musl; then
-		die "musl libc detected without apk; install Node.js >= 22.5 from your distribution first."
-	fi
-
-	case "$(uname -m)" in
-		x86_64 | amd64) _node_arch="x64" ;;
-		aarch64 | arm64) _node_arch="arm64" ;;
-		*) die "Unsupported CPU architecture: $(uname -m)" ;;
-	esac
-
-	_tarball="node-v${NODE_VERSION}-linux-${_node_arch}.tar.gz"
-	_url="${NODE_MIRROR}/v${NODE_VERSION}/${_tarball}"
-	_tmp_tgz="$(mktemp /tmp/bsb-node.XXXXXX)"
-
-	log "Downloading portable Node.js v${NODE_VERSION} (${_node_arch}) from ${_url}..."
-	download_file "${_url}" "${_tmp_tgz}"
-
-	rm -rf "${RUNTIME_DIR}/node"
-	mkdir -p "${RUNTIME_DIR}/node"
-	tar -xzf "${_tmp_tgz}" -C "${RUNTIME_DIR}/node" --strip-components=1
-	rm -f "${_tmp_tgz}"
-
-	NODE_BIN="${RUNTIME_DIR}/node/bin/node"
-	test_node_sqlite "${NODE_BIN}" || die "Downloaded Node.js failed node:sqlite verification"
-	log "Installed portable Node.js ($("${NODE_BIN}" -v)) without system packages."
-}
-
-# ---------------------------------------------------------------- app files
-
-copy_app_from() {
-	for _f in ${APP_FILES}; do
-		[ -f "$1/${_f}" ] || return 1
-	done
-	for _f in ${APP_FILES}; do
-		cp -f "$1/${_f}" "${APP_DIR}/${_f}.new"
-	done
-	for _f in ${APP_FILES}; do
-		mv -f "${APP_DIR}/${_f}.new" "${APP_DIR}/${_f}"
-	done
-}
-
-# One GitHub tarball, no git/npm needed; only vps/ is extracted.
-download_app_tarball() {
-	_tmp="$(mktemp -d /tmp/bsb-mirror-src.XXXXXX)"
-	if download_file "${REPO_TARBALL_URL}" "${_tmp}/src.tar.gz" 2>/dev/null &&
-		tar -xzf "${_tmp}/src.tar.gz" -C "${_tmp}" 2>/dev/null; then
-		for _dir in "${_tmp}"/*/vps; do
-			if [ -d "${_dir}" ] && copy_app_from "${_dir}"; then
-				rm -rf "${_tmp}"
-				return 0
-			fi
-		done
-	fi
-	rm -rf "${_tmp}"
-	return 1
-}
-
-install_app_files() {
+install_binary() {
 	mkdir -p "${APP_DIR}" "${DATA_DIR}" "${LOG_DIR}"
+	_asset="bsb-mirror-linux-${ARCH}"
+	_tmpbin="${APP_BIN}.new"
 
-	_script_dir=""
-	case "$0" in
-		*/install.sh | install.sh)
-			[ -f "$0" ] && _script_dir="$(cd "$(dirname "$0")" && pwd)"
-			;;
-	esac
-
-	if [ -n "${_script_dir}" ] && copy_app_from "${_script_dir}"; then
-		log "Copied VPS mirror modules from ${_script_dir}"
-	elif copy_app_from "$(pwd)/vps"; then
-		log "Copied VPS mirror modules from $(pwd)/vps"
-	elif download_app_tarball; then
-		log "Installed VPS mirror modules from ${REPO_TARBALL_URL}"
+	if [ -n "${BSB_BINARY}" ]; then
+		[ -f "${BSB_BINARY}" ] || die "BSB_BINARY not found: ${BSB_BINARY}"
+		log "Installing prebuilt binary from ${BSB_BINARY}..."
+		cp -f "${BSB_BINARY}" "${_tmpbin}"
+	elif [ -n "${BSB_BINARY_URL}" ]; then
+		log "Downloading bsb-mirror binary from ${BSB_BINARY_URL}..."
+		download_file "${BSB_BINARY_URL}" "${_tmpbin}"
 	else
-		log "Tarball unavailable; downloading modules from ${REPO_RAW_BASE}/vps/..."
-		for _f in ${APP_FILES}; do
-			download_file "${REPO_RAW_BASE}/vps/${_f}" "${APP_DIR}/${_f}.new"
-		done
-		for _f in ${APP_FILES}; do
-			mv -f "${APP_DIR}/${_f}.new" "${APP_DIR}/${_f}"
-		done
+		if [ "${BSB_VERSION}" = "latest" ]; then
+			_base_dl="$(apply_github_mirror "${REPO_BASE}/releases/latest/download")"
+		else
+			_base_dl="$(apply_github_mirror "${REPO_BASE}/releases/download/${BSB_VERSION}")"
+		fi
+		_bin_url="${_base_dl}/${_asset}"
+		_sum_url="${_base_dl}/checksums.txt"
+		_sum_file="$(mktemp /tmp/bsb-checksums.XXXXXX)"
+		trap 'rm -f "${_sum_file}" "${_tmpbin}"' EXIT
+
+		log "Downloading ${_asset} (${BSB_VERSION}) from ${_bin_url}..."
+		download_file "${_bin_url}" "${_tmpbin}"
+		log "Verifying SHA-256 checksum from ${_sum_url}..."
+		download_file "${_sum_url}" "${_sum_file}"
+		_expected="$(awk -v name="${_asset}" '$2 == name || $2 == ("*" name) {print $1; exit}' "${_sum_file}")"
+		rm -f "${_sum_file}"
+		[ -n "${_expected}" ] || die "Checksum entry for ${_asset} missing in checksums.txt"
+		verify_sha256 "${_tmpbin}" "${_expected}"
+		trap - EXIT
 	fi
+
+	chmod 755 "${_tmpbin}"
+	"${_tmpbin}" version >/dev/null 2>&1 || die "Downloaded binary failed version self-check (${_tmpbin})"
+	mv -f "${_tmpbin}" "${APP_BIN}"
+	log "Installed $("${APP_BIN}" version)"
 }
 
 # ---------------------------------------------------------------- config
@@ -374,7 +297,6 @@ has_config_key() {
 	grep -qE "^$1=" "${CONFIG_FILE}" 2>/dev/null
 }
 
-# Replace KEY=... in config.env (or append it), keeping mode 600.
 set_config_value() {
 	_tmpcfg="${CONFIG_FILE}.tmp"
 	awk -v key="$1" -v val="$2" '
@@ -404,21 +326,21 @@ update_existing_config() {
 	[ -n "${_v}" ] && SYNC_DUMP_URL="${_v}"
 	_v="$(read_config_value SYNC_RATE_PER_SEC "${CONFIG_FILE}")"
 	[ -n "${_v}" ] && SYNC_RATE_PER_SEC="${_v}"
-
-	# Node may have moved (apk upgrade, new portable build): re-detected on every run.
-	set_config_value NODE_BIN "${NODE_BIN}"
-	set_config_value NODE_SQLITE_FLAG "${NODE_SQLITE_FLAG}"
-
-	# Re-tier the heap unless the user set their own value (160 was the old fixed default).
-	_v="$(read_config_value NODE_OPTIONS "${CONFIG_FILE}")"
-	if [ -z "${_v}" ] || [ "${_v}" = "--max-old-space-size=160" ]; then
-		set_config_value NODE_OPTIONS "${NODE_OPTIONS_AUTO}"
-		log "NODE_OPTIONS set to ${NODE_OPTIONS_AUTO} for ${MEM_LIMIT_MB:-unknown} MiB"
-	elif [ "${_v}" != "${NODE_OPTIONS_AUTO}" ]; then
-		log "Keeping custom NODE_OPTIONS=${_v} (auto tier would be ${NODE_OPTIONS_AUTO})"
+	if [ -z "${GITHUB_MIRROR}" ]; then
+		_v="$(read_config_value GITHUB_MIRROR "${CONFIG_FILE}")"
+		[ -n "${_v}" ] && GITHUB_MIRROR="${_v}"
+	else
+		set_config_value GITHUB_MIRROR "${GITHUB_MIRROR}"
 	fi
+
+	has_config_key SERVE_STRATEGY || set_config_value SERVE_STRATEGY "local-first"
+	has_config_key GOMEMLIMIT || set_config_value GOMEMLIMIT "${GOMEMLIMIT_AUTO}"
 	has_config_key LOG_LEVEL || set_config_value LOG_LEVEL "${LOG_LEVEL}"
 	LOG_LEVEL="$(read_config_value LOG_LEVEL "${CONFIG_FILE}")"
+
+	if [ -d "${INSTALL_DIR}/runtime" ]; then
+		log "Note: legacy Node.js runtime exists at ${INSTALL_DIR}/runtime; remove it manually to reclaim ~95 MiB."
+	fi
 }
 
 write_config() {
@@ -443,13 +365,11 @@ write_config() {
 	log "Creating ${CONFIG_FILE}..."
 	umask 077
 	cat >"${CONFIG_FILE}" <<EOF
-NODE_BIN=${NODE_BIN}
-NODE_SQLITE_FLAG=${NODE_SQLITE_FLAG}
-NODE_OPTIONS=${NODE_OPTIONS_AUTO}
 HOST=${HOST}
 PORT=${PORT}
 DATA_DIR=${DATA_DIR}
 LOG_LEVEL=${LOG_LEVEL}
+GOMEMLIMIT=${GOMEMLIMIT_AUTO}
 UPSTREAM_PRIMARY=${UPSTREAM_PRIMARY}
 UPSTREAM_TIMEOUT_MS=5000
 SERVE_STRATEGY=local-first
@@ -466,8 +386,10 @@ SYNC_CONCURRENCY=${SYNC_CONCURRENCY}
 SYNC_INTERVAL_HOURS=${SYNC_INTERVAL_HOURS}
 SYNC_SUPPLEMENTARY=${SYNC_SUPPLEMENTARY}
 MIN_FREE_DISK_MB=512
-# SQLite tuning (defaults suit 256 MB+ hosts):
+GITHUB_MIRROR=${GITHUB_MIRROR}
+# SQLite dual-pool tuning (total cache stays within SQLITE_CACHE_SIZE_KB):
 # SQLITE_CACHE_SIZE_KB=8000
+# SQLITE_READ_CONNS=4
 # SQLITE_SYNCHRONOUS=NORMAL
 # SQLITE_WAL_AUTOCHECKPOINT=500
 # SQLITE_BUSY_TIMEOUT_MS=5000
@@ -479,7 +401,6 @@ EOF
 # ---------------------------------------------------------------- runtime scripts
 
 write_runtime_scripts() {
-	# run.sh: the one entry point every init system starts.
 	cat >"${RUN_BIN}.tmp" <<'EOF'
 #!/bin/sh
 INSTALL_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -487,20 +408,14 @@ set -a
 . "${INSTALL_DIR}/config.env"
 set +a
 echo "$$" >"${INSTALL_DIR}/server.pid"
-# At LOG_LEVEL=error only stderr (errors, crashes) is kept.
 case "${LOG_LEVEL:-error}" in
 	error | silent) exec >/dev/null ;;
 esac
-# node:sqlite prints an ExperimentalWarning on every start; keep the error log for real errors.
-if [ -n "${NODE_SQLITE_FLAG:-}" ]; then
-	exec "${NODE_BIN}" --disable-warning=ExperimentalWarning "${NODE_SQLITE_FLAG}" "${INSTALL_DIR}/app/server.mjs"
-fi
-exec "${NODE_BIN}" --disable-warning=ExperimentalWarning "${INSTALL_DIR}/app/server.mjs"
+exec "${INSTALL_DIR}/app/bsb-mirror" serve
 EOF
 	chmod 755 "${RUN_BIN}.tmp"
 	mv -f "${RUN_BIN}.tmp" "${RUN_BIN}"
 
-	# supervisor.sh: watchdog for hosts without systemd/OpenRC (containers).
 	cat >"${SUPERVISOR_BIN}.tmp" <<'EOF'
 #!/bin/sh
 INSTALL_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -560,13 +475,13 @@ CONFIG_FILE="${INSTALL_DIR}/config.env"
 LOG_FILE="${INSTALL_DIR}/logs/bsb-mirror.log"
 PID_FILE="${INSTALL_DIR}/server.pid"
 SUP_PID_FILE="${INSTALL_DIR}/supervisor.pid"
+APP_BIN="${INSTALL_DIR}/app/bsb-mirror"
 SERVICE_NAME="bsb-mirror"
 
 set -a
 . "${CONFIG_FILE}"
 set +a
 
-# Same commands on every distro: systemd, OpenRC, or the built-in watchdog.
 service_mode() {
 	if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1 &&
 		[ -f "/etc/systemd/system/${SERVICE_NAME}.service" ]; then
@@ -579,14 +494,6 @@ service_mode() {
 	fi
 }
 MODE="$(service_mode)"
-
-run_node() {
-	if [ -n "${NODE_SQLITE_FLAG:-}" ]; then
-		"${NODE_BIN}" "${NODE_SQLITE_FLAG}" "$@"
-	else
-		"${NODE_BIN}" "$@"
-	fi
-}
 
 pid_alive() {
 	[ -f "$1" ] || return 1
@@ -646,6 +553,9 @@ cmd_restart() {
 
 cmd_status() {
 	echo "Init: ${MODE}"
+	if [ -x "${APP_BIN}" ]; then
+		echo "Binary: $("${APP_BIN}" version 2>/dev/null || echo unknown)"
+	fi
 	case "${MODE}" in
 		systemd) systemctl --no-pager status "${SERVICE_NAME}" || true ;;
 		openrc) rc-service "${SERVICE_NAME}" status || true ;;
@@ -653,7 +563,7 @@ cmd_status() {
 	if pid_alive "${PID_FILE}"; then
 		_pid="$(cat "${PID_FILE}")"
 		_rss="$(awk '/^VmRSS:/ {printf "%d", $2/1024}' "/proc/${_pid}/status" 2>/dev/null || echo "?")"
-		echo "Status: RUNNING (PID ${_pid}, RSS ${_rss} MiB, ${NODE_OPTIONS:-no heap cap})"
+		echo "Status: RUNNING (PID ${_pid}, RSS ${_rss} MiB, GOMEMLIMIT=${GOMEMLIMIT:-unset})"
 	else
 		echo "Status: STOPPED"
 	fi
@@ -667,12 +577,13 @@ cmd_status() {
 	if command -v curl >/dev/null 2>&1; then
 		curl -fsS -m 3 "http://127.0.0.1:${PORT}/mirror" || echo "(not reachable)"
 		echo ""
+	elif command -v wget >/dev/null 2>&1; then
+		wget -qO- -T 3 "http://127.0.0.1:${PORT}/mirror" || echo "(not reachable)"
+		echo ""
+	elif command -v python3 >/dev/null 2>&1; then
+		python3 -c 'import sys, urllib.request; print(urllib.request.urlopen(sys.argv[1], timeout=3).read().decode("utf-8", "replace"))' "http://127.0.0.1:${PORT}/mirror" 2>/dev/null || echo "(not reachable)"
 	else
-		run_node -e "
-			fetch('http://127.0.0.1:${PORT}/mirror')
-				.then(async r => console.log(await r.text()))
-				.catch(() => console.log('(not reachable)'));
-		"
+		echo "(install curl or wget to preview /mirror)"
 	fi
 }
 
@@ -686,7 +597,12 @@ cmd_logs() {
 }
 
 cmd_update() {
-	_url="${REPO_RAW_BASE:-https://raw.githubusercontent.com/HSSkyBoy/bsb-mirror/main}/vps/install.sh"
+	_raw="${REPO_RAW_BASE:-https://raw.githubusercontent.com/HSSkyBoy/bsb-mirror/main}/vps/install.sh"
+	if [ -n "${GITHUB_MIRROR:-}" ]; then
+		_url="${GITHUB_MIRROR%/}/${_raw}"
+	else
+		_url="${_raw}"
+	fi
 	_tmp="$(mktemp /tmp/bsb-mirror-install.XXXXXX)"
 	trap 'rm -f "${_tmp}"' EXIT
 
@@ -696,27 +612,13 @@ cmd_update() {
 	elif command -v wget >/dev/null 2>&1; then
 		wget -qO "${_tmp}" "${_url}"
 	else
-		run_node -e "
-			import('node:fs').then(async fs => {
-				const res = await fetch(process.argv[1]);
-				if (!res.ok) throw new Error('HTTP ' + res.status);
-				fs.writeFileSync(process.argv[2], Buffer.from(await res.arrayBuffer()));
-			}).catch(e => { console.error(e); process.exit(1); });
-		" "${_url}" "${_tmp}"
+		echo "Error: curl or wget is required for self-update." >&2
+		return 1
 	fi
 
-	if [ ! -s "${_tmp}" ]; then
-		echo "Error: downloaded installer is empty." >&2
-		return 1
-	fi
-	# Older installers were bash scripts; check and run with the shell they declare.
-	_shell=sh
-	head -n 1 "${_tmp}" | grep -q bash && _shell=bash
-	if ! "${_shell}" -n "${_tmp}"; then
-		echo "Error: downloaded installer failed syntax check." >&2
-		return 1
-	fi
-	INSTALL_DIR="${INSTALL_DIR}" NON_INTERACTIVE=1 "${_shell}" "${_tmp}"
+	[ -s "${_tmp}" ] || { echo "Error: downloaded installer is empty." >&2; return 1; }
+	sh -n "${_tmp}" || { echo "Error: downloaded installer failed syntax check." >&2; return 1; }
+	INSTALL_DIR="${INSTALL_DIR}" NON_INTERACTIVE=1 GITHUB_MIRROR="${GITHUB_MIRROR:-}" sh "${_tmp}"
 }
 
 cmd_uninstall() {
@@ -745,18 +647,19 @@ case "${_cmd}" in
 	restart) cmd_restart ;;
 	status) cmd_status ;;
 	logs) cmd_logs ;;
-	sync) run_node "${INSTALL_DIR}/app/sync.mjs" --once "$@" ;;
+	sync) exec "${APP_BIN}" sync --once "$@" ;;
 	import)
 		if [ -z "${1:-}" ]; then
 			echo "Usage: bsb-mirrorctl import <dir-or-database.zip>" >&2
 			exit 1
 		fi
-		run_node "${INSTALL_DIR}/app/import-csv.mjs" "$1"
+		exec "${APP_BIN}" import "$@"
 		;;
+	version) exec "${APP_BIN}" version ;;
 	update) cmd_update ;;
 	uninstall) cmd_uninstall ;;
 	*)
-		echo "Usage: bsb-mirrorctl {start|stop|restart|status|logs|sync|import <path>|update|uninstall}"
+		echo "Usage: bsb-mirrorctl {start|stop|restart|status|logs|sync|import <path>|version|update|uninstall}"
 		exit 1
 		;;
 esac
@@ -832,7 +735,6 @@ depend() {
 
 start_pre() {
 	checkpath -d -m 0755 "${LOG_DIR}"
-	# supervise-daemon does not rotate; keep at most 5 MiB + one old file.
 	if [ -f "${LOG_DIR}/bsb-mirror.log" ] &&
 		[ "\$(wc -c <"${LOG_DIR}/bsb-mirror.log")" -gt 5242880 ]; then
 		mv -f "${LOG_DIR}/bsb-mirror.log" "${LOG_DIR}/bsb-mirror.log.old"
@@ -896,7 +798,7 @@ print_summary() {
 	elif [ -n "${UPSTREAM_PRIMARY}" ] && [ "${_mode}" = "once" ]; then
 		_note="One-time prefix seed enabled against ${UPSTREAM_PRIMARY} (runs once at ${SYNC_RATE_PER_SEC} req/s, no periodic full scan)."
 	elif [ -n "${UPSTREAM_PRIMARY}" ]; then
-		_note="Serving upstream (${UPSTREAM_PRIMARY}) via on-demand read-through + SQLite SWR cache (SYNC_MODE=${_mode}, zero periodic 65,536-prefix scanning)."
+		_note="Serving upstream (${UPSTREAM_PRIMARY}) via on-demand read-through + SQLite SWR cache (SYNC_MODE=${_mode}, SERVE_STRATEGY=local-first)."
 	else
 		_note="Running in standalone local-only mode (no remote upstream configured). To add an upstream later, edit UPSTREAM_PRIMARY in ${CONFIG_FILE} and run 'bsb-mirrorctl restart'."
 	fi
@@ -908,15 +810,16 @@ print_summary() {
 	cat <<EOF
 
 ========================================================================
-BSB Standalone VPS Mirror installed successfully!
+BSB Standalone VPS Mirror (Go) installed successfully!
 ========================================================================
 Install Dir:  ${INSTALL_DIR}
 Listen Addr:  ${_listen}
 Init System:  ${INIT_SYSTEM}
 Log Level:    ${LOG_LEVEL}
+GOMEMLIMIT:   ${GOMEMLIMIT_AUTO}
 SQLite Data:  ${DATA_DIR}/bsb-mirror.sqlite
 Config File:  ${CONFIG_FILE}
-Control CLI:  bsb-mirrorctl {start|stop|restart|status|logs|sync|import <path>|update|uninstall}
+Control CLI:  bsb-mirrorctl {start|stop|restart|status|logs|sync|import <path>|version|update|uninstall}
 
 Next Steps:
 1. Expose port ${PORT} via HTTPS:
@@ -938,8 +841,7 @@ EOF
 
 main() {
 	check_system
-	ensure_node
-	install_app_files
+	install_binary
 	prompt_upstream
 	write_config
 	write_runtime_scripts

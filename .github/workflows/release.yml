@@ -1,0 +1,73 @@
+name: Release Binaries
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (e.g. v0.2.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  release:
+    name: Build & publish Go binaries
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Test before release
+        run: go test -count=1 ./...
+
+      - name: Build release binaries
+        shell: bash
+        run: |
+          mkdir -p dist
+          COMMIT="$(git rev-parse HEAD)"
+          LDFLAGS="-s -w -X main.version=${RELEASE_TAG} -X main.commit=${COMMIT}"
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/bsb-mirror-linux-amd64 ./cmd/bsb-mirror
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/bsb-mirror-linux-arm64 ./cmd/bsb-mirror
+          (cd dist && sha256sum bsb-mirror-linux-amd64 bsb-mirror-linux-arm64 > checksums.txt)
+          cat dist/checksums.txt
+          ls -lh dist
+
+      - name: Publish GitHub Release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" \
+              dist/bsb-mirror-linux-amd64 \
+              dist/bsb-mirror-linux-arm64 \
+              dist/checksums.txt \
+              --clobber
+          else
+            gh release create "${RELEASE_TAG}" \
+              dist/bsb-mirror-linux-amd64 \
+              dist/bsb-mirror-linux-arm64 \
+              dist/checksums.txt \
+              --title "${RELEASE_TAG}" \
+              --generate-notes
+          fi

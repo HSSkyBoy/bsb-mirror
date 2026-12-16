@@ -1,0 +1,14 @@
+services:
+  bsb-mirror:
+    image: ghcr.io/hsskyboy/bsb-mirror:latest
+    container_name: bsb-mirror
+    restart: unless-stopped
+    user: "${PUID:-1000}:${PGID:-1000}"
+    env_file:
+      - .env
+    ports:
+      - "127.0.0.1:${PORT:-9867}:${PORT:-9867}"
+    volumes:
+      # Mount the /data directory (not just the .sqlite file) so WAL/SHM stay persistent.
+      - ./data:/data
+      - ./import:/import:ro

@@ -1,0 +1,17 @@
+.git
+.github
+.gitignore
+.gitattributes
+README.md
+edgeone.json
+functions
+public
+vps
+dist
+data
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.env
+.env.*
+bsb-mirror
