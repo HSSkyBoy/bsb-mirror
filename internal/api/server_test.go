@@ -818,3 +818,137 @@ func TestDualStackListenFallbackAndPortConflict(t *testing.T) {
 	}
 	_ = busySrv.DB().Close()
 }
+
+func TestVideoLabelsBatchAndProxyPassthrough(t *testing.T) {
+	bv1 := "BV1xx411c7mD"
+	bv2 := "BV1234567890"
+	prefix1 := store.VideoPrefix4(bv1)
+	prefix2 := store.VideoPrefix4(bv2)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/ready":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("OK"))
+		case "/api/videoLabels/" + prefix1:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{"videoID":"` + bv1 + `","segments":[{"cid":"1001","category":"sponsor","UUID":"u1","locked":0,"votes":3,"videoDuration":120}]}]`))
+		case "/api/videoLabels/" + prefix2:
+			w.WriteHeader(http.StatusNotFound)
+		case "/api/portVideo":
+			switch r.Header.Get("X-Test-Mode") {
+			case "502":
+				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = w.Write([]byte("无法获取搬运片段，请稍后重试。"))
+			default:
+				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte("无法获取YouTube视频信息，请重试。"))
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer upstream.Close()
+
+	cfg := DefaultConfig()
+	cfg.Port = 0
+	cfg.DataDir = t.TempDir()
+	cfg.UpstreamPrimary = upstream.URL
+	cfg.Logger = NewLogger("silent", io.Discard)
+
+	srv, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, err := srv.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	baseURL := "http://" + addr.String()
+
+	// 1. Method validation for /api/videoLabels/batch
+	if r, err := http.Get(baseURL + "/api/videoLabels/batch"); err != nil || r.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for GET /api/videoLabels/batch, got %v %v", r, err)
+	} else {
+		r.Body.Close()
+	}
+
+	// 2. Rejects query params, invalid BV IDs, and empty arrays
+	for _, tc := range []struct {
+		url  string
+		body string
+	}{
+		{baseURL + "/api/videoLabels/batch?foo=1", `{"videoIDs":["` + bv1 + `"]}`},
+		{baseURL + "/api/videoLabels/batch", `{"videoIDs":[]}`},
+		{baseURL + "/api/videoLabels/batch", `{"videoIDs":["invalid"]}`},
+		{baseURL + "/api/videoLabels/batch", `{"videoIDs":["` + bv1 + `"],"extra":1}`},
+	} {
+		r, err := http.Post(tc.url, "application/json", strings.NewReader(tc.body))
+		if err != nil || r.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 for %s %s, got %v %v", tc.url, tc.body, r, err)
+		}
+		r.Body.Close()
+	}
+
+	// 3. Valid batch dedupes in order, returns [] for unlabeled videos, and sets no-store
+	rBatch, err := http.Post(
+		baseURL+"/api/videoLabels/batch",
+		"application/json",
+		strings.NewReader(`{"videoIDs":["`+bv1+`","`+bv2+`","`+bv1+`"]}`),
+	)
+	if err != nil || rBatch.StatusCode != http.StatusOK {
+		t.Fatalf("batch request failed: %v %v", rBatch, err)
+	}
+	if rBatch.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("expected Cache-Control: no-store, got %q", rBatch.Header.Get("Cache-Control"))
+	}
+	var batchOut []map[string]any
+	_ = json.NewDecoder(rBatch.Body).Decode(&batchOut)
+	rBatch.Body.Close()
+	if len(batchOut) != 2 || batchOut[0]["videoID"] != bv1 || len(batchOut[0]["segments"].([]any)) != 1 || batchOut[1]["videoID"] != bv2 || len(batchOut[1]["segments"].([]any)) != 0 {
+		t.Fatalf("unexpected batch output: %+v", batchOut)
+	}
+
+	// 4. Generic proxied write endpoints pass through upstream 500 without tripping breaker
+	for range 4 {
+		rPort, err := http.Post(baseURL+"/api/portVideo", "application/json", strings.NewReader(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(rPort.Body)
+		rPort.Body.Close()
+		if rPort.StatusCode != http.StatusInternalServerError || string(b) != "无法获取YouTube视频信息，请重试。" {
+			t.Fatalf("expected passthrough 500 with upstream message, got %d %q", rPort.StatusCode, string(b))
+		}
+	}
+	if srv.isUpstreamBlocked() {
+		t.Fatal("upstream 500 on passthrough endpoint must not trip mirror circuit breaker")
+	}
+
+	// 5. Upstream unreachable still returns 503 upstream_offline, while cached batch still serves locally
+	upstream.Close()
+
+	rOfflineBatch, err := http.Post(
+		baseURL+"/api/videoLabels/batch",
+		"application/json",
+		strings.NewReader(`{"videoIDs":["`+bv1+`","`+bv2+`"]}`),
+	)
+	if err != nil || rOfflineBatch.StatusCode != http.StatusOK {
+		t.Fatalf("offline batch failed: %v %v", rOfflineBatch, err)
+	}
+	rOfflineBatch.Body.Close()
+
+	rOfflinePort, err := http.Post(baseURL+"/api/portVideo", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var offlineBody map[string]any
+	_ = json.NewDecoder(rOfflinePort.Body).Decode(&offlineBody)
+	rOfflinePort.Body.Close()
+	if rOfflinePort.StatusCode != http.StatusServiceUnavailable || offlineBody["error"] != "upstream_offline" {
+		t.Fatalf("expected 503 upstream_offline when upstream unreachable, got %d %+v", rOfflinePort.StatusCode, offlineBody)
+	}
+}

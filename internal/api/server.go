@@ -455,6 +455,10 @@ func (s *Server) recordUpstreamFailure(err error) {
 }
 
 func (s *Server) fetchFromUpstream(ctx context.Context, pathAndSearch, method string, headers http.Header, body []byte) (*http.Response, error) {
+	return s.fetchFromUpstreamWithFailurePolicy(ctx, pathAndSearch, method, headers, body, true)
+}
+
+func (s *Server) fetchFromUpstreamWithFailurePolicy(ctx context.Context, pathAndSearch, method string, headers http.Header, body []byte, record500AsFailure bool) (*http.Response, error) {
 	if !s.hasUpstream {
 		return nil, errors.New("Upstream is not configured")
 	}
@@ -490,7 +494,9 @@ func (s *Server) fetchFromUpstream(ctx context.Context, pathAndSearch, method st
 	res.Body = &cancelOnClose{ReadCloser: res.Body, cancel: cancel}
 
 	if res.StatusCode >= 500 {
-		s.recordUpstreamFailure(&syncer.HTTPStatusError{Status: res.StatusCode, URL: pathAndSearch})
+		if record500AsFailure || res.StatusCode != http.StatusInternalServerError {
+			s.recordUpstreamFailure(&syncer.HTTPStatusError{Status: res.StatusCode, URL: pathAndSearch})
+		}
 	} else {
 		s.recordUpstreamSuccess()
 	}

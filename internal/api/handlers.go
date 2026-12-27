@@ -16,7 +16,12 @@ import (
 	"github.com/HSSkyBoy/bsb-mirror/internal/store"
 )
 
-var prefixRegex = regexp.MustCompile(`(?i)^[0-9a-f]{4,32}$`)
+var (
+	prefixRegex = regexp.MustCompile(`(?i)^[0-9a-f]{4,32}$`)
+	bvIDRegex   = regexp.MustCompile(`^BV[0-9A-Za-z]{10}$`)
+)
+
+const maxVideoLabelBatch = 100
 
 var kvCacheablePaths = map[string]bool{
 	"/api/overview":                 true,
@@ -156,6 +161,20 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if strings.EqualFold(path, "/api/videoLabels/batch") {
+		if method != http.MethodPost {
+			w.Header().Set("Allow", "POST, OPTIONS")
+			s.sendText(w, r, http.StatusMethodNotAllowed, "Method Not Allowed", nil)
+			return
+		}
+		body, ok := s.readBody(w, r)
+		if !ok {
+			return
+		}
+		s.handleVideoLabelsBatch(w, r, body)
+		return
+	}
+
 	if method == http.MethodGet || isHead {
 		if path == "/api/skipSegments" {
 			s.handleSkipSegmentsGet(w, r, "", false)
@@ -203,7 +222,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !s.isUpstreamBlocked() {
-		if wrote, _ := s.proxyUpstreamRequest(w, r, method, body); wrote {
+		if wrote, _ := s.proxyUpstreamRequest(w, r, method, body, true); wrote {
 			return
 		}
 	}
@@ -815,7 +834,81 @@ func (s *Server) recordKVPruneWrite(pathname string, hasQuery bool) {
 	}
 }
 
-func (s *Server) proxyUpstreamRequest(w http.ResponseWriter, r *http.Request, method string, body []byte) (bool, int) {
+func (s *Server) handleVideoLabelsBatch(w http.ResponseWriter, r *http.Request, body []byte) {
+	if r.URL.RawQuery != "" {
+		s.sendText(w, r, http.StatusBadRequest, "Expected a JSON object with 1 to 100 videoIDs.", map[string]string{
+			"Cache-Control": "no-store",
+		})
+		return
+	}
+
+	var payload map[string]any
+	if err := json.Unmarshal(body, &payload); err != nil || len(payload) != 1 {
+		s.sendText(w, r, http.StatusBadRequest, "Expected a JSON object with 1 to 100 videoIDs.", map[string]string{
+			"Cache-Control": "no-store",
+		})
+		return
+	}
+	rawIDs, ok := payload["videoIDs"].([]any)
+	if !ok || len(rawIDs) == 0 || len(rawIDs) > maxVideoLabelBatch {
+		s.sendText(w, r, http.StatusBadRequest, "Expected a JSON object with 1 to 100 videoIDs.", map[string]string{
+			"Cache-Control": "no-store",
+		})
+		return
+	}
+
+	ids := make([]string, 0, len(rawIDs))
+	seen := make(map[string]bool, len(rawIDs))
+	for _, value := range rawIDs {
+		id, ok := value.(string)
+		if !ok || !bvIDRegex.MatchString(id) {
+			s.sendText(w, r, http.StatusBadRequest, "Invalid videoID.", map[string]string{
+				"Cache-Control": "no-store",
+			})
+			return
+		}
+		if !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+
+	skipCache := r.Header.Get("X-Skip-Cache") == "1"
+	byPrefix := make(map[string]*store.Snapshot)
+	for _, id := range ids {
+		prefix4 := store.VideoPrefix4(id)
+		if _, loaded := byPrefix[prefix4]; loaded {
+			continue
+		}
+		res := s.resolvePrefixSnapshot("videoLabels", prefix4, skipCache)
+		byPrefix[prefix4] = res.Snapshot
+	}
+
+	out := make([]map[string]any, 0, len(ids))
+	for _, id := range ids {
+		prefix4 := store.VideoPrefix4(id)
+		var segments any = []any{}
+		if snap := byPrefix[prefix4]; snap != nil {
+			for _, raw := range snap.Items {
+				if m, ok := raw.(map[string]any); ok && stringOf(m["videoID"]) == id && m["segments"] != nil {
+					segments = m["segments"]
+					break
+				}
+			}
+		}
+		out = append(out, map[string]any{
+			"videoID":  id,
+			"segments": segments,
+		})
+	}
+
+	s.sendJSON(w, r, http.StatusOK, out, map[string]string{
+		"Cache-Control":     "no-store",
+		"X-BSB-Data-Source": "local-batch",
+	})
+}
+
+func (s *Server) proxyUpstreamRequest(w http.ResponseWriter, r *http.Request, method string, body []byte, passthrough5xx bool) (bool, int) {
 	forwardHeaders := make(http.Header)
 	for _, key := range []string{
 		"Accept",
@@ -835,13 +928,13 @@ func (s *Server) proxyUpstreamRequest(w http.ResponseWriter, r *http.Request, me
 	if r.URL.RawQuery != "" {
 		pathAndSearch += "?" + r.URL.RawQuery
 	}
-	res, err := s.fetchFromUpstream(r.Context(), pathAndSearch, method, forwardHeaders, body)
+	res, err := s.fetchFromUpstreamWithFailurePolicy(r.Context(), pathAndSearch, method, forwardHeaders, body, !passthrough5xx)
 	if err != nil {
 		return false, 0
 	}
 	defer res.Body.Close()
 
-	if res.StatusCode >= 500 {
+	if !passthrough5xx && res.StatusCode >= 500 {
 		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
 		return false, res.StatusCode
 	}
@@ -866,7 +959,7 @@ func (s *Server) proxyUpstreamRequest(w http.ResponseWriter, r *http.Request, me
 
 func (s *Server) handlePostSkipSegments(w http.ResponseWriter, r *http.Request, body []byte) {
 	if !s.isUpstreamBlocked() {
-		if wrote, status := s.proxyUpstreamRequest(w, r, http.MethodPost, body); wrote {
+		if wrote, status := s.proxyUpstreamRequest(w, r, http.MethodPost, body, false); wrote {
 			if status >= 200 && status < 300 {
 				var parsed map[string]any
 				if len(body) > 0 {
@@ -988,7 +1081,7 @@ func (s *Server) handlePostSkipSegments(w http.ResponseWriter, r *http.Request, 
 
 func (s *Server) handleVote(w http.ResponseWriter, r *http.Request, method string, body []byte) {
 	if !s.isUpstreamBlocked() {
-		if wrote, _ := s.proxyUpstreamRequest(w, r, method, body); wrote {
+		if wrote, _ := s.proxyUpstreamRequest(w, r, method, body, false); wrote {
 			return
 		}
 	}
@@ -1035,7 +1128,7 @@ func (s *Server) handleVote(w http.ResponseWriter, r *http.Request, method strin
 
 func (s *Server) handleViewed(w http.ResponseWriter, r *http.Request, method string, body []byte) {
 	if !s.isUpstreamBlocked() {
-		if wrote, _ := s.proxyUpstreamRequest(w, r, method, body); wrote {
+		if wrote, _ := s.proxyUpstreamRequest(w, r, method, body, false); wrote {
 			return
 		}
 	}
